@@ -14,12 +14,14 @@ data_generation/
 ├── generate.py                # هسته: دو مرحله‌ی تولید + حلقه‌ی اصلاح
 ├── pilot.py                   # اجرای پایلوت/تولید — ذخیره‌ی افزودنی در JSON
 ├── verify_few_shot.py         # اعتبارسنجی مثال‌های طلایی (ساختاری/نحوی/حل‌پذیری)
+├── diagnose.py                # عیب‌یابی محیط (Fast Downward، کتابخانه‌ها، مسیرها)
 ├── requirements.txt
 ├── validators/
 │   ├── __init__.py
 │   ├── sanitizer.py           # پاک‌سازی + استخراج جفت PDDL از خروجی آزاد
 │   ├── syntactic.py           # اعتبارسنجی نحوی (بازرسی ساختاری + PyVAL)
-│   └── semantic.py            # حل‌پذیری با Fast Downward
+│   ├── semantic.py            # حل‌پذیری: Fast Downward + پشتیبان
+│   └── strips_checker.py      # برنامه‌ریز پشتیبان خالص پایتون
 ├── prompts/                   # توسط setup_prompts.py ساخته می‌شود
 │   ├── system_prompt_description.txt
 │   ├── system_prompt_pddl.txt
@@ -169,6 +171,8 @@ os.environ["OPENROUTER_API_KEY"] = userdata.get("OPENROUTER_API_KEY")
 |---|---|
 | `python setup_prompts.py` | ساخت/بازسازی `prompts/` و بازرسی مثال‌ها |
 | `python verify_few_shot.py` | اعتبارسنجی سه‌لایه‌ی مثال‌های طلایی |
+| `python verify_few_shot.py --verbose` | همان + لاگ کامل برنامه‌ریز |
+| `python diagnose.py` | عیب‌یابی محیط (توصیه‌شده پیش از اولین اجرا) |
 | `python pilot.py --n 2` | پایلوت کوچک (۱۰ رکورد) |
 | `python pilot.py --n 3 --domains fire_support,logistics` | فقط دو دامنه |
 | `python pilot.py --n 2 --fresh` | پاک‌کردن نتایج قبلی |
@@ -183,10 +187,24 @@ os.environ["OPENROUTER_API_KEY"] = userdata.get("OPENROUTER_API_KEY")
 |---|---|---|
 | `OPENROUTER_API_KEY تنظیم نشده` | کلید در محیط نیست | سلول ۳ را اجرا کنید |
 | `429` تکراری | سهمیه‌ی ۵۰ درخواست/روز | یک‌بار ۱۰ دلار شارژ → ۱۰۰۰ درخواست/روز؛ یا `--n` را کم کنید و چند روز ادامه دهید |
-| `Fast Downward در دسترس نیست` | نصب pip ناموفق | `pip install fast-downward` یا `FAST_DOWNWARD_PATH` را ست کنید |
+| **همه‌ی مثال‌ها «حل‌ناپذیر»** | فراخوانی Fast Downward شکست خورده و نتیجه به‌اشتباه «حل‌ناپذیر» تفسیر شده بود (باگ نسخه ۲.۰) | در ۲.۱ رفع شد: نتیجه‌ی نامشخص جدا می‌شود و برنامه‌ریز پشتیبان فعال است. برای ریشه‌یابی: `python diagnose.py` |
+| `Fast Downward در دسترس نیست` | نصب pip ناموفق | `pip install fast-downward` یا `FAST_DOWNWARD_PATH` را ست کنید؛ تا آن زمان برنامه‌ریز پشتیبان کار می‌کند |
 | `PyVAL در دسترس نیست` | اختیاری | مشکلی نیست؛ بازرسی ساختاری جایگزین می‌شود |
 | `ModuleNotFoundError: validators` | اجرا از پوشه‌ی اشتباه | `%cd data_generation` |
 | `description_invalid | پاسخ شامل کد` | مدل قوی‌تر انتخاب کنید | `MODEL_TEACHER` را به یک مدل مشخص تغییر دهید |
+
+### دربارهٔ سه‌حالته بودنِ اعتبارسنجی معنایی (۲.۱)
+
+`check_solvability` سه حالت دارد و این تفکیک حیاتی است:
+
+| خروجی | معنی | رفتار خط لوله |
+|---|---|---|
+| `True` | پلن پیدا شد | رکورد `success` |
+| `False` | قطعاً حل‌ناپذیر (فقط با جست‌وجوی **کامل** یعنی `astar` اثبات می‌شود) | اصلاح با بازخورد برنامه‌ریز |
+| `None` | **نامشخص** (ابزار نبود/اجرا نشد/سقف زمان) | رکورد با `solution_found = null` و `meta.warning` |
+
+> نکته‌ی فنی: `lama-first` و `greedy` جست‌وجوهای **ناقص** هستند؛ «راه‌حل پیدا نکرد» در آن‌ها
+> اثبات حل‌ناپذیری نیست. نسخه ۲.۰ این تفکیک را نداشت و همان‌جا بود که همه‌ی نمونه‌ها رد شدند.
 
 ---
 
