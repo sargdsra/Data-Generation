@@ -1,0 +1,32 @@
+(define (domain ground_maneuver)
+  (:requirements :strips :typing :negative-preconditions)
+  (:types unit waypoint objective)
+  (:predicates
+    (at ?u - unit ?w - waypoint)
+    (connected ?a - waypoint ?b - waypoint)
+    (blocked ?w - waypoint)
+    (reconnoitered ?w - waypoint)
+    (objective-at ?o - objective ?w - waypoint)
+    (secured ?o - objective)
+  )
+  (:action move
+    :parameters (?u - unit ?from - waypoint ?to - waypoint)
+    :precondition (and (at ?u ?from) (connected ?from ?to) (not (blocked ?to)))
+    :effect (and (not (at ?u ?from)) (at ?u ?to))
+  )
+  (:action clear-route
+    :parameters (?u - unit ?from - waypoint ?to - waypoint)
+    :precondition (and (at ?u ?from) (connected ?from ?to) (blocked ?to))
+    :effect (not (blocked ?to))
+  )
+  (:action reconnoiter
+    :parameters (?u - unit ?w - waypoint)
+    :precondition (at ?u ?w)
+    :effect (reconnoitered ?w)
+  )
+  (:action secure-objective
+    :parameters (?u - unit ?o - objective ?w - waypoint)
+    :precondition (and (at ?u ?w) (objective-at ?o ?w) (reconnoitered ?w))
+    :effect (secured ?o)
+  )
+)

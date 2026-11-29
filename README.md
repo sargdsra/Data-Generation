@@ -1,0 +1,202 @@
+# خط لوله تولید داده — نسخه ۲ (v2)
+
+بازنویسی خط لوله‌ی تولید داده بر پایه‌ی تحلیل پایلوت ۱.
+هدف: برطرف‌کردن پنج علت ریشه‌ای که نرخ موفقیت را به **۱۱.۹٪** رسانده بود.
+
+---
+
+## ۱. ساختار پروژه
+
+```
+data_generation/
+├── config.py                  # تنظیمات مرکزی (مدل، پارامترها، مسیرها)
+├── setup_prompts.py           # ساخت prompts/ (دو پرامپت + ۵ مثال طلایی)
+├── generate.py                # هسته: دو مرحله‌ی تولید + حلقه‌ی اصلاح
+├── pilot.py                   # اجرای پایلوت/تولید — ذخیره‌ی افزودنی در JSON
+├── verify_few_shot.py         # اعتبارسنجی مثال‌های طلایی (ساختاری/نحوی/حل‌پذیری)
+├── requirements.txt
+├── validators/
+│   ├── __init__.py
+│   ├── sanitizer.py           # پاک‌سازی + استخراج جفت PDDL از خروجی آزاد
+│   ├── syntactic.py           # اعتبارسنجی نحوی (بازرسی ساختاری + PyVAL)
+│   └── semantic.py            # حل‌پذیری با Fast Downward
+├── prompts/                   # توسط setup_prompts.py ساخته می‌شود
+│   ├── system_prompt_description.txt
+│   ├── system_prompt_pddl.txt
+│   └── few_shot_examples.json
+└── output/
+    ├── raw/                   # فایل‌های موقت PDDL
+    ├── logs/pipeline.log
+    └── pilot_results.json     # نتایج
+```
+
+---
+
+## ۲. نصب
+
+```bash
+pip install -r requirements.txt
+```
+
+Fast Downward از pip نصب می‌شود (wheel آماده دارد) و دیگر نیازی به کامپایل از سورس نیست.
+اگر روی سامانه‌ی دیگری نصب کرده‌اید، مسیر را در `config.py` یا متغیر محیطی بدهید:
+
+```bash
+export FAST_DOWNWARD_PATH=/path/to/fast-downward.py
+```
+
+---
+
+## ۳. کلید API
+
+```bash
+export OPENROUTER_API_KEY=sk-or-...
+```
+
+در Colab از **Secrets** استفاده کنید (آیکون کلید در نوار کناری) با نام `OPENROUTER_API_KEY`،
+یا در یک سلول:
+
+```python
+import os
+os.environ["OPENROUTER_API_KEY"] = "sk-or-..."
+```
+
+> **توصیه‌ی مهم برای گزارش:** به‌جای `openrouter/free` یک مدل مشخص بگذارید تا بدانید داده‌ها را
+> کدام مدل ساخته است:
+> ```python
+> os.environ["MODEL_TEACHER"] = "meta-llama/llama-3.3-70b-instruct:free"
+> ```
+> نام مدل واقعیِ هر تماس در لاگ `output/logs/pipeline.log` و در بخش «مدل‌های واقعی
+> استفاده‌شده» در گزارش پایانی `pilot.py` ثبت می‌شود.
+
+---
+
+## ۴. اجرا در Google Colab
+
+```python
+# سلول ۱ — آپلود/کلون پروژه
+!ls data_generation   # پس از آپلود پوشه
+
+# سلول ۲ — نصب
+%cd data_generation
+!pip install -q -r requirements.txt
+
+# سلول ۳ — کلید
+import os
+from google.colab import userdata
+os.environ["OPENROUTER_API_KEY"] = userdata.get("OPENROUTER_API_KEY")
+
+# سلول ۴ — داربست پرامپت‌ها
+!python setup_prompts.py
+
+# سلول ۵ — اعتبارسنجی مثال‌های طلایی (این گام را رد نکنید)
+!python verify_few_shot.py
+
+# سلول ۶ — پایلوت کوچک: ۲ سناریو از هر دامنه = ۱۰ رکورد
+!python pilot.py --n 2
+```
+
+اگر `ModuleNotFoundError: validators` گرفتید، یعنی پوشه‌ی `validators/__init__.py` در آپلود
+جا افتاده است یا از پوشه‌ی اشتباه اجرا می‌کنید (`%cd data_generation` را چک کنید).
+
+---
+
+## ۵. منطق خط لوله
+
+```
+توصیف طبیعی  ──►  گارد ورودی  ──►  تولید PDDL  ──►  استخراج+پاک‌سازی
+                                                          │
+                        ┌─────────────────────────────────┘
+                        ▼
+              اعتبارسنجی نحوی (۳ تلاش) ── خطا؟ ──► اصلاح با بازخورد واقعی
+                        │
+                        ▼
+              حل‌پذیری با Fast Downward (۴ تلاش) ── خطا؟ ──► اصلاح با لاگ برنامه‌ریز
+                        │
+                        ▼
+                    رکورد موفق
+```
+
+**سه تفاوت اصلی با نسخه ۱**
+
+| موضوع | نسخه ۱ | نسخه ۲ |
+|---|---|---|
+| پرامپت مرحله ۱ | همان پرامپت PDDL (نتیجه: ۱۰۰٪ «توصیف‌ها» PDDL بودند) | پرامپت مستقل با ممنوعیت صریح کد |
+| گارد ورودی | نداشت | `is_valid_description()` |
+| Few-shot | خالی | ۵ مثال طلایی حل‌پذیر |
+| پاک‌سازی | نداشت | `sanitize_pddl()` + استخراج از خروجی آزاد |
+| `max_tokens` | نداشت (یک خروجی ۲۲۳٬۹۳۷ کاراکتری!) | ۹۰۰ / ۲۶۰۰ |
+| خطای ذخیره‌شده | پیام عمومی | پیام واقعی اعتبارسنج (۴۰۰ کاراکتر) |
+
+---
+
+## ۶. خروجی
+
+`output/pilot_results.json` یک **آرایه‌ی تخت** است که رکوردهای اجراهای قبلی در آن حفظ
+می‌شوند (مگر با `--fresh`). هر رکورد:
+
+```json
+{
+  "domain": "fire_support",
+  "scenario_index": 1,
+  "run_timestamp": "2026-11-29T11:40:00",
+  "description": "[زمینه مأموریت] ...",
+  "pddl": {
+    "domain": "(define (domain fire_support) ...",
+    "problem": "(define (problem fire-support-01) ...",
+    "solution_found": true,
+    "plan_cost": 5,
+    "plan_log": "INFO ... Solution found!"
+  },
+  "status": "success",
+  "error": null,
+  "meta": {
+    "description": {"attempts": 1, "models": ["meta-llama/llama-3.3-70b-instruct:free"]},
+    "pddl": {"syntax_attempts": 1, "semantic_attempts": 1, "last_error": ""}
+  },
+  "elapsed_sec": 22.4
+}
+```
+
+`status` یکی از `success` / `failed` / `crashed` است. در `failed`، فیلد `error` پیام واقعی
+اعتبارسنج را نگه می‌دارد — دقیقاً همان چیزی که در پایلوت ۱ نداشتیم.
+
+---
+
+## ۷. دستورها
+
+| دستور | کار |
+|---|---|
+| `python setup_prompts.py` | ساخت/بازسازی `prompts/` و بازرسی مثال‌ها |
+| `python verify_few_shot.py` | اعتبارسنجی سه‌لایه‌ی مثال‌های طلایی |
+| `python pilot.py --n 2` | پایلوت کوچک (۱۰ رکورد) |
+| `python pilot.py --n 3 --domains fire_support,logistics` | فقط دو دامنه |
+| `python pilot.py --n 2 --fresh` | پاک‌کردن نتایج قبلی |
+| `python pilot.py --n 100` | تولید کامل ۵۰۰ سناریو |
+| `python pilot.py --n 1 --out /content/test.json` | فایل خروجی دلخواه |
+
+---
+
+## ۸. عیب‌یابی
+
+| نشانه | علت | راه‌حل |
+|---|---|---|
+| `OPENROUTER_API_KEY تنظیم نشده` | کلید در محیط نیست | سلول ۳ را اجرا کنید |
+| `429` تکراری | سهمیه‌ی ۵۰ درخواست/روز | یک‌بار ۱۰ دلار شارژ → ۱۰۰۰ درخواست/روز؛ یا `--n` را کم کنید و چند روز ادامه دهید |
+| `Fast Downward در دسترس نیست` | نصب pip ناموفق | `pip install fast-downward` یا `FAST_DOWNWARD_PATH` را ست کنید |
+| `PyVAL در دسترس نیست` | اختیاری | مشکلی نیست؛ بازرسی ساختاری جایگزین می‌شود |
+| `ModuleNotFoundError: validators` | اجرا از پوشه‌ی اشتباه | `%cd data_generation` |
+| `description_invalid | پاسخ شامل کد` | مدل قوی‌تر انتخاب کنید | `MODEL_TEACHER` را به یک مدل مشخص تغییر دهید |
+
+---
+
+## ۹. انتظار عملکرد
+
+| پیکربندی | نرخ موفقیت تخمینی |
+|---|---|
+| نسخه ۱ (پایلوت واقعی) | ۱۱.۹٪ |
+| نسخه ۲ با `openrouter/free` | ۵۰–۶۵٪ |
+| نسخه ۲ + مدل مشخص قوی‌تر + Few-shot | ۷۵–۸۵٪ |
+
+برای رسیدن به هدف ۸۵٪ در گزارش، اگر نرخ پایین‌تر بود: تعداد مثال‌های Few-shot را به ۲
+در هر دامنه برسانید و `MODEL_TEACHER` را ثابت کنید.

@@ -1,0 +1,33 @@
+(define (domain information_operations)
+  (:requirements :strips :typing)
+  (:types team node info-asset)
+  (:predicates
+    (at ?t - team ?n - node)
+    (link-up ?a - node ?b - node)
+    (compromised ?n - node)
+    (secured ?n - node)
+    (has-access ?t - team ?n - node)
+    (asset-at ?a - info-asset ?n - node)
+    (data-extracted ?a - info-asset)
+  )
+  (:action move
+    :parameters (?t - team ?from - node ?to - node)
+    :precondition (and (at ?t ?from) (link-up ?from ?to))
+    :effect (and (not (at ?t ?from)) (at ?t ?to))
+  )
+  (:action isolate-and-harden
+    :parameters (?t - team ?n - node)
+    :precondition (and (at ?t ?n) (compromised ?n))
+    :effect (and (not (compromised ?n)) (secured ?n))
+  )
+  (:action grant-access
+    :parameters (?t - team ?n - node)
+    :precondition (at ?t ?n)
+    :effect (has-access ?t ?n)
+  )
+  (:action extract-data
+    :parameters (?t - team ?n - node ?a - info-asset)
+    :precondition (and (at ?t ?n) (has-access ?t ?n) (asset-at ?a ?n))
+    :effect (data-extracted ?a)
+  )
+)

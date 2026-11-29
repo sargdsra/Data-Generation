@@ -1,0 +1,9 @@
+# ==========================================================
+#  Pipeline v2 - requirements.txt
+#  نصب:  pip install -r requirements.txt
+#  توجه: Fast Downward از pip نصب می‌شود (wheel آماده دارد)
+# ==========================================================
+openai>=1.40.0
+fast-downward>=23.6.0
+# اعتبارسنج نحوی PDDL (اختیاری اما توصیه‌شده)
+pddl-pyvalidator>=0.1.0

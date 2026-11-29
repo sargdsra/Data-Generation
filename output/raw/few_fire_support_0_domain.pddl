@@ -1,0 +1,33 @@
+(define (domain fire_support)
+  (:requirements :strips :typing :negative-preconditions)
+  (:types unit target location)
+  (:predicates
+    (at ?u - unit ?l - location)
+    (located ?t - target ?l - location)
+    (in-range ?u - unit ?t - target)
+    (has-ammo ?u - unit)
+    (supply-point ?l - location)
+    (designated ?t - target)
+    (neutralized ?t - target)
+  )
+  (:action move
+    :parameters (?u - unit ?from - location ?to - location)
+    :precondition (at ?u ?from)
+    :effect (and (not (at ?u ?from)) (at ?u ?to))
+  )
+  (:action designate-target
+    :parameters (?o - unit ?t - target ?l - location)
+    :precondition (and (at ?o ?l) (located ?t ?l))
+    :effect (designated ?t)
+  )
+  (:action fire
+    :parameters (?u - unit ?t - target)
+    :precondition (and (has-ammo ?u) (designated ?t) (in-range ?u ?t) (not (neutralized ?t)))
+    :effect (and (not (has-ammo ?u)) (neutralized ?t))
+  )
+  (:action resupply
+    :parameters (?u - unit ?l - location)
+    :precondition (and (at ?u ?l) (supply-point ?l))
+    :effect (has-ammo ?u)
+  )
+)

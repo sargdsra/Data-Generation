@@ -1,0 +1,25 @@
+(define (domain logistics)
+  (:requirements :strips :typing)
+  (:types vehicle depot supply)
+  (:predicates
+    (at ?v - vehicle ?d - depot)
+    (road ?a - depot ?b - depot)
+    (supply-at ?s - supply ?d - depot)
+    (loaded ?v - vehicle ?s - supply)
+  )
+  (:action drive
+    :parameters (?v - vehicle ?from - depot ?to - depot)
+    :precondition (and (at ?v ?from) (road ?from ?to))
+    :effect (and (not (at ?v ?from)) (at ?v ?to))
+  )
+  (:action load
+    :parameters (?v - vehicle ?s - supply ?d - depot)
+    :precondition (and (at ?v ?d) (supply-at ?s ?d))
+    :effect (and (loaded ?v ?s) (not (supply-at ?s ?d)))
+  )
+  (:action unload
+    :parameters (?v - vehicle ?s - supply ?d - depot)
+    :precondition (and (at ?v ?d) (loaded ?v ?s))
+    :effect (and (not (loaded ?v ?s)) (supply-at ?s ?d))
+  )
+)

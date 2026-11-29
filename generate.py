@@ -1,0 +1,567 @@
+# -*- coding: utf-8 -*-
+"""
+generate.py  —  هسته‌ی خط لوله تولید داده (نسخه ۲)
+====================================================
+این نسخه بر پایه‌ی تحلیل پایلوت ۱ بازنویسی شده است. چهار تغییر بنیادی:
+
+  ۱. **تفکیک پرامپت دو مرحله**
+     مرحله ۱ (توصیف طبیعی) و مرحله ۲ (PDDL) پرامپت‌های مستقل دارند.
+     در پایلوت ۱، پرامپت PDDL در هر دو مرحله استفاده می‌شد و نتیجه‌اش این بود
+     که ۱۰۰٪ «توصیف‌ها» در واقع PDDL بودند.
+
+  ۲. **اعتبارسنجی گارد ورودی**
+     پیش از رفتن به مرحله ۲، خودِ توصیف اعتبارسنجی می‌شود.
+
+  ۳. **لایه‌ی پاک‌سازی (sanitizer)**
+     خروجی مدل قبل از رسیدن به اعتبارسنج نحوی پاک‌سازی می‌شود.
+
+  ۴. **مدیریت خطای واقعی + سقف توکن**
+     خطاهای 429/خالی/JSON نامعتبر از هم تفکیک می‌شوند، max_tokens تعیین شده،
+     و پیام واقعی اعتبارسنج در نتایج ذخیره می‌شود.
+
+نقاط ورود اصلی:
+    generate_description(domain, ...)               → (desc, meta)
+    generate_pddl_with_validation(desc, domain)     → (pair, error, meta)
+    pipeline_status()                               → وضعیت ابزارها
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import time
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+import config as CFG
+from validators.sanitizer import (
+    clean_pair,
+    extract_pddl_pair,
+    paren_balanced,
+    structural_precheck,
+)
+from validators.semantic import check_solvability, fast_downward_available
+from validators.syntactic import syntax_available, validate_syntax
+
+try:
+    from openai import OpenAI
+except ImportError:  # pragma: no cover
+    OpenAI = None  # type: ignore
+
+CFG.ensure_dirs()
+
+# ------------------------------------------------------------------
+# کلاینت (Lazy) و شمارنده‌ها
+# ------------------------------------------------------------------
+_CLIENT = None
+_CALL_COUNTER = 0
+MODEL_USAGE: List[Dict[str, Any]] = []   # ثبت مدل واقعی هر تماس
+
+# بذرهای تنوع برای جلوگیری از تکرار سناریوها
+_SCENE_VARIANTS = [
+    "زمین کوهستانی و دید محدود",
+    "زمین شهری و درگیری نزدیک",
+    "بیابان باز و دید وسیع",
+    "جنگل و اختلال در ارتباطات رادیویی",
+    "شب و کاهش کارآمدی حسگرها",
+    "باران شدید و کاهش دقت هدف‌گیری",
+]
+
+
+# ==================================================================
+#  ابزارهای پایه
+# ==================================================================
+def _client():
+    """ساخت کلاینت OpenAI-compatible در اولین استفاده."""
+    global _CLIENT
+    if _CLIENT is not None:
+        return _CLIENT
+    if OpenAI is None:
+        raise RuntimeError("کتابخانه openai نصب نیست. اجرا کنید: pip install openai")
+    api_key = os.getenv(CFG.API_KEY_ENV)
+    if not api_key:
+        raise RuntimeError(
+            f"متغیر محیطی {CFG.API_KEY_ENV} تنظیم نشده است. "
+            f"در Colab: از Secrets استفاده کنید یا os.environ بگذارید."
+        )
+    _CLIENT = OpenAI(
+        api_key=api_key,
+        base_url=CFG.BASE_URL,
+        default_headers={"X-Title": "Military-SLM-Planning-Dataset"},
+    )
+    return _CLIENT
+
+
+def _log(message: str) -> None:
+    """چاپ و ثبت لاگ در فایل."""
+    stamp = datetime.now().strftime("%H:%M:%S")
+    line = f"[{stamp}] {message}"
+    print(line, flush=True)
+    try:
+        log_path = os.path.join(CFG.LOG_DIR, "pipeline.log")
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_text(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def load_few_shot() -> Dict[str, List[Dict[str, str]]]:
+    """بارگذاری مثال‌های طلایی؛ در صورت نبود، خطای روشن می‌دهد."""
+    if not os.path.isfile(CFG.FEW_SHOT_JSON):
+        raise FileNotFoundError(
+            f"فایل {CFG.FEW_SHOT_JSON} یافت نشد. ابتدا «python setup_prompts.py» را اجرا کنید."
+        )
+    with open(CFG.FEW_SHOT_JSON, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+# ==================================================================
+#  تماس با مدل
+# ==================================================================
+def call_llm(
+    prompt: str,
+    *,
+    temperature: float,
+    max_tokens: int,
+    tag: str = "",
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """
+    یک تماس با مدل زبانی، با backoff نمایی برای 429 و بازآزمون برای پاسخ خالی.
+
+    خروجی: (متن یا None، فراداده شامل مدل واقعی، طول، تعداد تلاش)
+    """
+    global _CALL_COUNTER
+
+    meta: Dict[str, Any] = {"tag": tag, "attempts": 0, "model": None, "len": 0}
+    client = _client()
+
+    for attempt in range(1, CFG.MAX_RETRIES_LLM + 1):
+        meta["attempts"] = attempt
+
+        # فاصله‌گذاری بین تماس‌ها (به‌جز اولین تماس کل اجرا)
+        if _CALL_COUNTER > 0:
+            time.sleep(CFG.SLEEP_BETWEEN_CALLS)
+        _CALL_COUNTER += 1
+
+        try:
+            response = client.chat.completions.create(
+                model=CFG.MODEL_TEACHER,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                messages=[{"role": "user", "content": prompt}],
+                timeout=CFG.REQUEST_TIMEOUT,
+            )
+        except Exception as exc:  # noqa: BLE001
+            text = str(exc)
+            if "429" in text or "rate" in text.lower() or "quota" in text.lower():
+                wait = min(2 ** attempt * 5, CFG.MAX_BACKOFF_SECONDS)
+                _log(f"  ⚠ محدودیت نرخ (429). مکث {wait}s … [{tag}]")
+                time.sleep(wait)
+                continue
+            _log(f"  ⚠ خطای تماس: {text[:150]} [{tag}]")
+            time.sleep(2)
+            continue
+
+        if not getattr(response, "choices", None):
+            _log(f"  ⚠ پاسخ بدون choices [{tag}]")
+            time.sleep(2)
+            continue
+
+        content = (response.choices[0].message.content or "").strip()
+        model_name = getattr(response, "model", None)
+
+        if not content:
+            _log(f"  ⚠ پاسخ خالی از مدل [{tag}]")
+            time.sleep(2)
+            continue
+
+        meta["model"] = model_name
+        meta["len"] = len(content)
+        if CFG.LOG_ACTUAL_MODEL:
+            MODEL_USAGE.append({"tag": tag, "model": model_name, "len": len(content)})
+            _log(f"  ← {model_name} ({len(content)} کاراکتر)")
+        return content, meta
+
+    _log(f"  ✗ همه‌ی {CFG.MAX_RETRIES_LLM} تلاش ناموفق بود [{tag}]")
+    return None, meta
+
+
+# ==================================================================
+#  مرحله ۱ — تولید توصیف طبیعی
+# ==================================================================
+_DESC_REQUIRED_SECTIONS = [
+    "[زمینه مأموریت]",
+    "[وضعیت خودی]",
+    "[وضعیت دشمن]",
+    "[محیط]",
+    "[محدودیت‌ها]",
+    "[هدف عملیاتی]",
+]
+
+_CODE_MARKERS = re.compile(
+    r"(\(define|:action|:precondition|:effect|\"domain\"|\"problem\"|```)", re.IGNORECASE
+)
+
+
+def is_valid_description(text: Optional[str]) -> Tuple[bool, str]:
+    """
+    گارد ورودی مرحله ۲: آیا متن، واقعاً یک «توصیف طبیعی» است؟
+    این دقیقاً همان گاردی است که در پایلوت ۱ نبود.
+    """
+    if not text:
+        return False, "پاسخ خالی بود."
+    if len(text) < 120:
+        return False, f"پاسخ بسیار کوتاه است ({len(text)} کاراکتر)."
+    if _CODE_MARKERS.search(text):
+        return False, "پاسخ شامل کد یا JSON است، نه توصیف طبیعی."
+    missing = [s for s in _DESC_REQUIRED_SECTIONS if s not in text]
+    if len(missing) > 2:
+        return False, "بخش‌های الزامی غایب: " + ", ".join(missing)
+    return True, ""
+
+
+def build_description_prompt(
+    domain: str,
+    constraints: str,
+    variant: str,
+    example_description: Optional[str],
+) -> str:
+    """ساخت پرامپت مرحله ۱."""
+    parts: List[str] = [load_text(CFG.PROMPT_DESCRIPTION)]
+
+    if example_description:
+        parts.append(
+            "نمونه‌ی سبک نگارش (فقط از نظر ساختار و لحن الگو بگیر، محتوا را تکرار نکن):\n"
+            "---\n" + example_description.strip() + "\n---"
+        )
+
+    parts.append(
+        f"دامنه‌ی هدف: {domain}\n"
+        f"ویژگی صحنه: {variant}\n"
+        f"محدودیت‌های اضافی: {constraints or 'ندارد'}\n\n"
+        "حالا یک سناریوی تازه و متفاوت با نمونه‌های قبلی بنویس. "
+        "دقیقاً شش بخش الزامی را با همان سرتیترها بیاور. هیچ کدی ننویس."
+    )
+    return "\n\n".join(parts)
+
+
+def generate_description(
+    domain: str,
+    constraints: str = "",
+    variant: Optional[str] = None,
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """
+    تولید و اعتبارسنجی توصیف طبیعی سناریو.
+
+    در صورت نامعتبر بودن پاسخ، با یک یادآوری اصلاحی دوباره تلاش می‌شود
+    (حداکثر MAX_ATTEMPTS_DESCRIPTION بار).
+    """
+    few_shot = load_few_shot()
+    examples = few_shot.get(domain) or []
+    example_description = examples[0]["description"] if examples else None
+
+    variant = variant or random.choice(_SCENE_VARIANTS)
+    meta: Dict[str, Any] = {"attempts": 0, "models": [], "reason": ""}
+
+    correction = ""
+    for attempt in range(1, CFG.MAX_ATTEMPTS_DESCRIPTION + 1):
+        meta["attempts"] = attempt
+        prompt = build_description_prompt(domain, constraints, variant, example_description)
+        if correction:
+            prompt += "\n\nاصلاحیه‌ی اجباری: " + correction
+
+        text, call_meta = call_llm(
+            prompt,
+            temperature=CFG.TEMPERATURE_DESCRIPTION,
+            max_tokens=CFG.MAX_TOKENS_DESCRIPTION,
+            tag=f"desc:{domain}#{attempt}",
+        )
+        if call_meta.get("model"):
+            meta["models"].append(call_meta["model"])
+
+        ok, reason = is_valid_description(text)
+        if ok:
+            meta.pop("reason", None)
+            return text, meta
+
+        meta["reason"] = reason
+        _log(f"  ⚠ توصیف نامعتبر ({reason}) — تلاش مجدد")
+        correction = (
+            f"پاسخ قبلی تو رد شد چون {reason} "
+            "این بار فقط متن سناریو با شش بخش الزامی بنویس؛ هیچ کد، JSON یا بک‌تیک ننویس."
+        )
+
+    return None, meta
+
+
+# ==================================================================
+#  مرحله ۲ — تولید PDDL با اعتبارسنجی چندلایه
+# ==================================================================
+def build_pddl_prompt(description: str, domain: str) -> str:
+    """ساخت پرامپت مرحله ۲ به همراه یک مثال کامل ورودی→خروجی."""
+    few_shot = load_few_shot()
+    parts: List[str] = [load_text(CFG.PROMPT_PDDL)]
+
+    examples = few_shot.get(domain) or []
+    if examples:
+        ex = examples[0]
+        demo_output = json.dumps(
+            {"domain": ex["domain"], "problem": ex["problem"]},
+            ensure_ascii=False,
+            indent=2,
+        )
+        parts.append(
+            "مثال کامل از دامنه‌ی مشابه (ورودی → خروجی مورد انتظار)\n"
+            "===== ورودی نمونه =====\n"
+            f"{ex['description'].strip()}\n"
+            "===== خروجی نمونه =====\n"
+            f"{demo_output}\n"
+            "===== پایان نمونه ====="
+        )
+
+    parts.append(
+        f"دامنه‌ی هدف: {domain}\n\n"
+        "===== توصیف سناریوی مورد نظر =====\n"
+        f"{description.strip()}\n"
+        "===== پایان توصیف =====\n\n"
+        "حالا فقط شیء JSON با کلیدهای \"domain\" و \"problem\" را برگردان."
+    )
+    return "\n\n".join(parts)
+
+
+def _write_pair(domain_text: str, problem_text: str, tag: str) -> Tuple[str, str]:
+    """نوشتن فایل‌های موقت PDDL و بازگرداندن مسیرها."""
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", tag)
+    domain_path = os.path.join(CFG.RAW_DIR, f"{safe}_domain.pddl")
+    problem_path = os.path.join(CFG.RAW_DIR, f"{safe}_problem.pddl")
+    with open(domain_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(domain_text)
+    with open(problem_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(problem_text)
+    return domain_path, problem_path
+
+
+def _syntax_check(domain_text: str, problem_text: str, tag: str) -> Tuple[bool, str]:
+    """
+    اعتبارسنجی نحوی دو لایه:
+      - بازرسی ساختاری پایتون (همیشه)
+      - PyVAL (اگر در دسترس باشد)
+    خروجی True یعنی «به‌قدر کافی سالم است» تا برنامه‌ریز امتحان شود.
+    """
+    ok, msg = structural_precheck(domain_text, problem_text)
+    if not ok:
+        return False, f"[ساختاری] {msg}"
+
+    domain_path, problem_path = _write_pair(domain_text, problem_text, tag)
+    status, message = validate_syntax(domain_path, problem_path)
+
+    if status is True:
+        return True, ""
+    if status is False:
+        return False, message
+    # status is None → ابزار در دسترس نیست؛ به برنامه‌ریز تکیه می‌کنیم
+    return True, ""
+
+
+def _parse_plan_cost(log: str) -> Optional[int]:
+    m = re.search(r"Plan cost:\s*(\d+)", log)
+    return int(m.group(1)) if m else None
+
+
+def generate_pddl_with_validation(
+    description: str,
+    domain: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], Dict[str, Any]]:
+    """
+    تولید جفت PDDL از یک توصیف طبیعی، با حلقه‌ی تولید-اعتبارسنجی-اصلاح.
+
+    خروجی: (record, error, meta)
+        record = {"domain":..., "problem":..., "plan_cost":..., "plan_log":...}
+        error  = None در صورت موفقیت، در غیر این صورت پیام دقیق
+        meta   = فراداده‌ی تشخیصی (تعداد تلاش، مدل‌ها، پیام آخرین خطا)
+    """
+    meta: Dict[str, Any] = {
+        "syntax_attempts": 0,
+        "semantic_attempts": 0,
+        "models": [],
+        "last_error": "",
+    }
+
+    # ---------- تولید اولیه ----------
+    prompt = build_pddl_prompt(description, domain)
+    text, call_meta = call_llm(
+        prompt,
+        temperature=CFG.TEMPERATURE_PDDL,
+        max_tokens=CFG.MAX_TOKENS_PDDL,
+        tag=f"pddl:{domain}",
+    )
+    if call_meta.get("model"):
+        meta["models"].append(call_meta["model"])
+    if not text:
+        meta["last_error"] = "مدل هیچ پاسخی نداد."
+        return None, "phase1: no LLM output", meta
+
+    pair = extract_pddl_pair(text)
+    if not pair:
+        meta["last_error"] = "خروجی مدل نه JSON معتبر بود و نه بلوک PDDL."
+        return None, "phase1: output is neither JSON nor PDDL", meta
+
+    domain_text, problem_text = clean_pair(*pair)
+
+    # ---------- حلقه‌ی نحوی ----------
+    syntax_ok = False
+    last_syntax_error = ""
+    for attempt in range(1, CFG.MAX_RETRIES_SYNTAX + 1):
+        meta["syntax_attempts"] = attempt
+        ok, err = _syntax_check(domain_text, problem_text, f"{domain}_syn{attempt}")
+        if ok:
+            syntax_ok = True
+            break
+
+        last_syntax_error = err
+        meta["last_error"] = err
+        _log(f"  ⚠ خطای نحوی (تلاش {attempt}): {err[:120]}")
+
+        repair_prompt = _build_repair_prompt(domain_text, problem_text, err, stage="syntax")
+        text, call_meta = call_llm(
+            repair_prompt,
+            temperature=CFG.TEMPERATURE_PDDL,
+            max_tokens=CFG.MAX_TOKENS_PDDL,
+            tag=f"pddl-repair-syn:{domain}#{attempt}",
+        )
+        if call_meta.get("model"):
+            meta["models"].append(call_meta["model"])
+        if not text:
+            continue
+        repaired = extract_pddl_pair(text)
+        if not repaired:
+            continue
+        domain_text, problem_text = clean_pair(*repaired)
+
+    if not syntax_ok:
+        return None, f"syntax failed | {last_syntax_error[:400]}", meta
+
+    # ---------- حلقه‌ی معنایی ----------
+    if not fast_downward_available():
+        meta["last_error"] = "Fast Downward در دسترس نیست؛ اعتبارسنجی معنایی انجام نشد."
+        return (
+            {
+                "domain": domain_text,
+                "problem": problem_text,
+                "solution_found": None,
+                "plan_cost": None,
+                "plan_log": "",
+            },
+            None,
+            meta,
+        )
+
+    last_log = ""
+    domain_path, problem_path = _write_pair(
+        domain_text, problem_text, f"{domain}_sem"
+    )
+
+    for attempt in range(1, CFG.MAX_RETRIES_SEMANTIC + 1):
+        meta["semantic_attempts"] = attempt
+        solvable, log = check_solvability(domain_path, problem_path)
+        if solvable:
+            return (
+                {
+                    "domain": domain_text,
+                    "problem": problem_text,
+                    "solution_found": True,
+                    "plan_cost": _parse_plan_cost(log),
+                    "plan_log": log[:3000],
+                },
+                None,
+                meta,
+            )
+
+        last_log = log
+        meta["last_error"] = log[:400]
+        _log(f"  ⚠ حل نشد (تلاش {attempt}): {log.strip().splitlines()[-1][:120] if log.strip() else '?'}")
+
+        repair_prompt = _build_repair_prompt(
+            domain_text, problem_text, log[-1500:], stage="semantic"
+        )
+        text, call_meta = call_llm(
+            repair_prompt,
+            temperature=CFG.TEMPERATURE_PDDL,
+            max_tokens=CFG.MAX_TOKENS_PDDL,
+            tag=f"pddl-repair-sem:{domain}#{attempt}",
+        )
+        if call_meta.get("model"):
+            meta["models"].append(call_meta["model"])
+        if not text:
+            continue
+        repaired = extract_pddl_pair(text)
+        if not repaired:
+            continue
+        domain_text, problem_text = clean_pair(*repaired)
+        # پس از هر اصلاح، دوباره اعتبارسنجی نحوی لازم است
+        ok, err = _syntax_check(domain_text, problem_text, f"{domain}_resyn{attempt}")
+        if not ok:
+            meta["last_error"] = f"[پس از اصلاح معنایی] {err[:300]}"
+            continue
+        domain_path, problem_path = _write_pair(
+            domain_text, problem_text, f"{domain}_sem{attempt}"
+        )
+
+    return None, f"semantic failed | {last_log[-400:]}", meta
+
+
+def _build_repair_prompt(
+    domain_text: str, problem_text: str, error: str, stage: str
+) -> str:
+    """ساخت پرامپت اصلاح با بازخورد واقعی اعتبارسنج."""
+    if stage == "syntax":
+        header = (
+            "خروجی PDDL تو از نظر نحوی نامعتبر بود. پیام واقعی اعتبارسنج چنین است:\n"
+            f"{error}\n\n"
+            "خطاهای رایجی که باید اصلاح شوند: توازن پرانتز، کلیدواژه‌های جمع "
+            "(:preconditions / :effects)، تکرار (:domain)، (:requirements) خالی، "
+            "کلیدواژه‌های بزرگ‌نویسی، و متن غیر-ASCII."
+        )
+    else:
+        header = (
+            "این مسئله توسط برنامه‌ریز Fast Downward حل نشد. خروجی برنامه‌ریز:\n"
+            f"{error}\n\n"
+            "احتمال‌های اصلی: هدف با زنجیره‌ی اقدامات قابل دستیابی نیست، "
+            "یا پیش‌شرطی ارضا نمی‌شود، یا محموله/شیئی اعلان نشده است. "
+            "مسئله را ساده‌تر و قابل‌حل‌تر کن، اما هدف نهایی را تغییر نده."
+        )
+
+    return (
+        load_text(CFG.PROMPT_PDDL)
+        + "\n\n=== بازخورد اعتبارسنج ===\n"
+        + header
+        + "\n\n=== دامنه‌ی فعلی ===\n"
+        + domain_text.strip()
+        + "\n\n=== مسئله‌ی فعلی ===\n"
+        + problem_text.strip()
+        + "\n\n=== پایان ===\n"
+        + "اکنون نسخه‌ی اصلاح‌شده را فقط به‌صورت JSON با کلیدهای \"domain\" و \"problem\" برگردان."
+    )
+
+
+# ==================================================================
+#  گزارش وضعیت ابزارها
+# ==================================================================
+def pipeline_status() -> Dict[str, Any]:
+    """وضعیت ابزارهای بیرونی و مدل، برای چاپ در ابتدای اجرا."""
+    return {
+        "model": CFG.MODEL_TEACHER,
+        "base_url": CFG.BASE_URL,
+        "fast_downward": fast_downward_available(),
+        "pyval": syntax_available(),
+        "few_shot_loaded": os.path.isfile(CFG.FEW_SHOT_JSON),
+        "prompts_ready": all(
+            os.path.isfile(p) for p in (CFG.PROMPT_DESCRIPTION, CFG.PROMPT_PDDL)
+        ),
+    }

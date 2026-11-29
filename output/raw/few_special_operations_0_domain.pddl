@@ -1,0 +1,32 @@
+(define (domain special_operations)
+  (:requirements :strips :typing)
+  (:types operator building target)
+  (:predicates
+    (at ?o - operator ?b - building)
+    (adjacent ?a - building ?b - building)
+    (entry-point-cleared ?b - building)
+    (secure ?b - building)
+    (target-in ?t - target ?b - building)
+    (captured ?t - target)
+  )
+  (:action move
+    :parameters (?o - operator ?from - building ?to - building)
+    :precondition (and (at ?o ?from) (adjacent ?from ?to))
+    :effect (and (not (at ?o ?from)) (at ?o ?to))
+  )
+  (:action breach
+    :parameters (?o - operator ?b - building)
+    :precondition (at ?o ?b)
+    :effect (entry-point-cleared ?b)
+  )
+  (:action clear-room
+    :parameters (?o - operator ?b - building)
+    :precondition (and (at ?o ?b) (entry-point-cleared ?b))
+    :effect (secure ?b)
+  )
+  (:action capture-target
+    :parameters (?o - operator ?t - target ?b - building)
+    :precondition (and (at ?o ?b) (secure ?b) (target-in ?t ?b))
+    :effect (captured ?t)
+  )
+)
