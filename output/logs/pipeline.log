@@ -1,0 +1,8 @@
+[17:14:55]   ← model=fake/model-x | finish=length | content=0 chars | reasoning=0 chars | tokens_out=400 | max_tokens=200 [test]
+[17:14:55]   ⚠ بودجه‌ی توکن تمام شد؛ افزایش به 400 و تلاش مجدد
+[17:14:57]   ← model=fake/model-x | finish=stop | content=5 chars | reasoning=0 chars | tokens_out=400 | max_tokens=400 [test]
+[17:14:57]   ← model=fake/model-x | finish=length | content=0 chars | reasoning=12 chars | tokens_out=400 | max_tokens=200 [test2]
+[17:14:57]   ⚠ بودجه‌ی توکن تمام شد؛ افزایش به 400 و تلاش مجدد
+[17:14:59]   ← model=fake/model-x | finish=length | content=0 chars | reasoning=12 chars | tokens_out=400 | max_tokens=400 [test2]
+[17:14:59]   ⚠ بودجه‌ی توکن تمام شد؛ افزایش به 800 و تلاش مجدد
+[17:15:01]   ✗ همه‌ی 2 تلاش ناموفق بود [test2] — آخرین مدل: fake/model-x

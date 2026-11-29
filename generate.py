@@ -62,6 +62,7 @@ CFG.ensure_dirs()
 _CLIENT = None
 _CALL_COUNTER = 0
 MODEL_USAGE: List[Dict[str, Any]] = []   # ثبت مدل واقعی هر تماس
+ATTEMPT_LOG: List[str] = []              # علت پاسخ‌های خالی/ناموفق
 
 # بذرهای تنوع برای جلوگیری از تکرار سناریوها
 _SCENE_VARIANTS = [
@@ -137,14 +138,23 @@ def call_llm(
     tag: str = "",
 ) -> Tuple[Optional[str], Dict[str, Any]]:
     """
-    یک تماس با مدل زبانی، با backoff نمایی برای 429 و بازآزمون برای پاسخ خالی.
+    یک تماس با مدل زبانی، با backoff نمایی برای 429 و بازآزمون هوشمند.
 
-    خروجی: (متن یا None، فراداده شامل مدل واقعی، طول، تعداد تلاش)
+    نسخه ۲.۲ — دو بهبود مهم برای ریشه‌یابی «مدل نتیجه‌ای برنمی‌گرداند»:
+      * نام مدلِ واقعی در **هر تلاش** (حتی ناموفق) چاپ و ثبت می‌شود،
+        همراه با finish_reason و مصرف توکن.
+      * اگر پاسخ خالی باشد و علت «اتمام توکن» (reasoning length) باشد،
+        سقف توکن به‌صورت خودکار افزایش می‌یابد و دوباره تلاش می‌شود.
+        مدل‌های استدلالی (R1، GPT-OSS و مشابه) بودجه‌ی توکن را صرف
+        «فکر کردن» می‌کنند و content خالی برمی‌گردانند.
     """
     global _CALL_COUNTER
 
-    meta: Dict[str, Any] = {"tag": tag, "attempts": 0, "model": None, "len": 0}
+    meta: Dict[str, Any] = {
+        "tag": tag, "attempts": 0, "model": None, "len": 0, "finish_reason": None,
+    }
     client = _client()
+    budget = max_tokens
 
     for attempt in range(1, CFG.MAX_RETRIES_LLM + 1):
         meta["attempts"] = attempt
@@ -158,42 +168,89 @@ def call_llm(
             response = client.chat.completions.create(
                 model=CFG.MODEL_TEACHER,
                 temperature=temperature,
-                max_tokens=max_tokens,
+                max_tokens=budget,
                 messages=[{"role": "user", "content": prompt}],
                 timeout=CFG.REQUEST_TIMEOUT,
             )
         except Exception as exc:  # noqa: BLE001
+            status = getattr(exc, "status_code", None)
+            body = getattr(exc, "body", None)
             text = str(exc)
-            if "429" in text or "rate" in text.lower() or "quota" in text.lower():
+            if status == 429 or "429" in text or "rate" in text.lower():
                 wait = min(2 ** attempt * 5, CFG.MAX_BACKOFF_SECONDS)
-                _log(f"  ⚠ محدودیت نرخ (429). مکث {wait}s … [{tag}]")
+                _log(f"  ⚠ 429 (محدودیت نرخ). مکث {wait}s … [{tag}]")
                 time.sleep(wait)
                 continue
-            _log(f"  ⚠ خطای تماس: {text[:150]} [{tag}]")
+            _log(
+                f"  ⚠ خطای تماس [{tag}] {type(exc).__name__}"
+                f"{f' status={status}' if status else ''}: {text[:160]}"
+            )
+            if body:
+                _log(f"     body: {str(body)[:200]}")
             time.sleep(2)
             continue
+
+        # --- نام مدل را حتی وقتی پاسخ خالی است ثبت کن ---
+        model_name = getattr(response, "model", None)
+        meta["model"] = model_name or meta["model"]
 
         if not getattr(response, "choices", None):
-            _log(f"  ⚠ پاسخ بدون choices [{tag}]")
+            if CFG.LOG_ACTUAL_MODEL:
+                MODEL_USAGE.append({"tag": tag, "model": model_name,
+                                    "attempt": attempt, "status": "no_choices"})
+            _log(f"  ⚠ پاسخ بدون choices | model={model_name} [{tag}]")
             time.sleep(2)
             continue
 
-        content = (response.choices[0].message.content or "").strip()
-        model_name = getattr(response, "model", None)
+        choice = response.choices[0]
+        finish = getattr(choice, "finish_reason", None)
+        meta["finish_reason"] = finish
+        message = getattr(choice, "message", None)
+        content = (getattr(message, "content", None) or "").strip()
+        reasoning = (getattr(message, "reasoning", None) or "") if message else ""
+        usage = getattr(response, "usage", None)
+        completion_tokens = getattr(usage, "completion_tokens", None)
 
-        if not content:
-            _log(f"  ⚠ پاسخ خالی از مدل [{tag}]")
-            time.sleep(2)
-            continue
+        _log(
+            f"  ← model={model_name} | finish={finish} | "
+            f"content={len(content)} chars | reasoning={len(reasoning)} chars | "
+            f"tokens_out={completion_tokens} | max_tokens={budget} [{tag}]"
+        )
 
-        meta["model"] = model_name
-        meta["len"] = len(content)
+        if content:
+            meta["len"] = len(content)
+            if CFG.LOG_ACTUAL_MODEL:
+                MODEL_USAGE.append({"tag": tag, "model": model_name,
+                                    "attempt": attempt, "status": "ok"})
+            return content, meta
+
         if CFG.LOG_ACTUAL_MODEL:
-            MODEL_USAGE.append({"tag": tag, "model": model_name, "len": len(content)})
-            _log(f"  ← {model_name} ({len(content)} کاراکتر)")
-        return content, meta
+            MODEL_USAGE.append({"tag": tag, "model": model_name, "attempt": attempt,
+                                "status": finish or "empty"})
 
-    _log(f"  ✗ همه‌ی {CFG.MAX_RETRIES_LLM} تلاش ناموفق بود [{tag}]")
+        # --- پاسخ خالی: تشخیص علت ---
+        if finish == "length":
+            ATTEMPT_LOG.append("finish=length (بودجه توکن تمام شد)")
+            if budget < CFG.MAX_TOKENS_CEILING:
+                budget = min(budget * 2, CFG.MAX_TOKENS_CEILING)
+                _log(f"  ⚠ بودجه‌ی توکن تمام شد؛ افزایش به {budget} و تلاش مجدد")
+            else:
+                _log("  ✗ بودجه‌ی توکن کافی نبود حتی در سقف؛ مدل دیگری انتخاب کنید")
+        elif reasoning:
+            ATTEMPT_LOG.append("فقط reasoning تولید شد، content خالی")
+            _log("  ⚠ مدل فقط «استدلال» تولید کرد و content خالی ماند "
+                 "(مدل استدلالی بدون بودجه‌ی کافی)")
+        elif finish == "content_filter":
+            ATTEMPT_LOG.append("content_filter")
+            _log("  ⚠ پاسخ توسط فیلتر محتوا حذف شد")
+        else:
+            ATTEMPT_LOG.append(f"پاسخ خالی (finish={finish})")
+            _log(f"  ⚠ پاسخ خالی (finish={finish}) از مدل {model_name}")
+
+        time.sleep(2)
+
+    _log(f"  ✗ همه‌ی {CFG.MAX_RETRIES_LLM} تلاش ناموفق بود [{tag}] — "
+         f"آخرین مدل: {meta['model']}")
     return None, meta
 
 

@@ -33,6 +33,7 @@ from typing import Any, Dict, List
 
 import config as CFG
 from generate import (
+    ATTEMPT_LOG,
     MODEL_USAGE,
     generate_description,
     generate_pddl_with_validation,
@@ -247,9 +248,24 @@ def print_summary(
 
     if MODEL_USAGE:
         print("\n  مدل‌های واقعی استفاده‌شده (برای گزارش):")
-        usage = Counter(u["model"] for u in MODEL_USAGE if u.get("model"))
-        for model, cnt in usage.most_common():
-            print(f"    {cnt:>3}x  {model}")
+        per_model: Dict[str, Counter] = defaultdict(Counter)
+        for u in MODEL_USAGE:
+            if not u.get("model"):
+                continue
+            per_model[u["model"]][u.get("status", "?")] += 1
+        for model, counter in sorted(per_model.items(), key=lambda kv: -sum(kv[1].values())):
+            ok_n = counter.get("ok", 0)
+            total_n = sum(counter.values())
+            others = {k: v for k, v in counter.items() if k != "ok"}
+            print(f"    {model:<52} ok={ok_n}/{total_n}   {others if others else ''}")
+
+    if ATTEMPT_LOG:
+        print("\n  علت‌های پاسخ خالی/ناموفق مدل:")
+        reasons = Counter()
+        for a in ATTEMPT_LOG:
+            reasons[a] += 1
+        for reason, cnt in reasons.most_common():
+            print(f"    [{cnt:>2}x] {reason}")
 
     print(f"\n  رکوردهای قبلی (حفظ‌شده): {previous_count}")
     print(f"  فایل نتایج: {out_path}")

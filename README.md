@@ -15,6 +15,7 @@ data_generation/
 ├── pilot.py                   # اجرای پایلوت/تولید — ذخیره‌ی افزودنی در JSON
 ├── verify_few_shot.py         # اعتبارسنجی مثال‌های طلایی (ساختاری/نحوی/حل‌پذیری)
 ├── diagnose.py                # عیب‌یابی محیط (Fast Downward، کتابخانه‌ها، مسیرها)
+├── probe_models.py            # آزمون مدل‌های رایگان: کدام واقعاً پاسخ می‌دهد؟
 ├── requirements.txt
 ├── validators/
 │   ├── __init__.py
@@ -173,6 +174,9 @@ os.environ["OPENROUTER_API_KEY"] = userdata.get("OPENROUTER_API_KEY")
 | `python verify_few_shot.py` | اعتبارسنجی سه‌لایه‌ی مثال‌های طلایی |
 | `python verify_few_shot.py --verbose` | همان + لاگ کامل برنامه‌ریز |
 | `python diagnose.py` | عیب‌یابی محیط (توصیه‌شده پیش از اولین اجرا) |
+| `python probe_models.py` | فهرست مدل‌های رایگان + آزمون پاسخ‌دهی هر مدل |
+| `python probe_models.py --json` | فقط فهرست مدل‌های رایگان |
+| `python probe_models.py --test <model>` | آزمون یک مدل مشخص |
 | `python pilot.py --n 2` | پایلوت کوچک (۱۰ رکورد) |
 | `python pilot.py --n 3 --domains fire_support,logistics` | فقط دو دامنه |
 | `python pilot.py --n 2 --fresh` | پاک‌کردن نتایج قبلی |
@@ -192,6 +196,44 @@ os.environ["OPENROUTER_API_KEY"] = userdata.get("OPENROUTER_API_KEY")
 | `PyVAL در دسترس نیست` | اختیاری | مشکلی نیست؛ بازرسی ساختاری جایگزین می‌شود |
 | `ModuleNotFoundError: validators` | اجرا از پوشه‌ی اشتباه | `%cd data_generation` |
 | `description_invalid | پاسخ شامل کد` | مدل قوی‌تر انتخاب کنید | `MODEL_TEACHER` را به یک مدل مشخص تغییر دهید |
+| **مدل هیچ پاسخی برنمی‌گرداند** | مدل رایگان انتخابی `openrouter/free` خالی/ناقص است، یا بودجه‌ی توکن صرف reasoning شده | `python probe_models.py` را اجرا کنید و یک مدل `ok` را pin کنید |
+
+### چگونه بفهمیم از کدام مدل استفاده می‌شود؟ (نسخه ۲.۲)
+
+سه راه، به‌ترتیب سودمندی:
+
+**۱) لاگ زنده در هر تماس.** در `generate.py` اکنون نام مدل واقعی در **هر تلاش**
+چاپ می‌شود، حتی وقتی پاسخ خالی است:
+
+```
+[10:12:03]   ← model=meta-llama/llama-3.3-70b-instruct:free | finish=stop | content=1840 chars | reasoning=0 chars | tokens_out=612 | max_tokens=2200 [desc:fire_support#1]
+[10:12:09]   ← model=nvidia/nemotron-3-ultra:free | finish=length | content=0 chars | reasoning=4096 chars | tokens_out=2200 | max_tokens=2200 [desc:fire_support#2]
+[10:12:09]   ⚠ بودجه‌ی توکن تمام شد؛ افزایش به 4400 و تلاش مجدد
+```
+
+این خط به‌طور همزمان چهار چیز را نشان می‌دهد: **کدام مدل**، **چرا خالی است**
+(`finish`)، **مصرف توکن**، و **بودجه**.
+
+**۲) خلاصه‌ی پایانی `pilot.py`.** در پایان اجرا، هر مدل با نرخ موفقیتش فهرست می‌شود:
+
+```
+مدل‌های واقعی استفاده‌شده (برای گزارش):
+  meta-llama/llama-3.3-70b-instruct:free        ok=18/20   {'length': 2}
+  nvidia/nemotron-3-ultra:free                  ok=3/9     {'length': 6}
+
+علت‌های پاسخ خالی/ناموفق مدل:
+  [6x] finish=length (بودجه توکن تمام شد)
+  [2x] پاسخ خالی (finish=None)
+```
+
+**۳) `python probe_models.py`** — فهرست مدل‌های رایگان و آزمون واقعی هرکدام با
+یک پرامپت کوتاه، و در پایان یک مدل پیشنهادی که در `MODEL_TEACHER` بگذارید.
+
+> ⚠️ **چرا پاسخ خالی می‌گیرید؟** بسیاری از مدل‌های رایگان، مدل‌های **استدلالی**
+> هستند (DeepSeek-R1، GPT-OSS، Nemotron): بودجه‌ی `max_tokens` را صرف
+> «فکر کردن» می‌کنند و `content` خالی با `finish_reason="length"` برمی‌گردانند.
+> در ۲.۲ بودجه به‌صورت خودکار تا `MAX_TOKENS_CEILING` دو برابر می‌شود، اما
+> راه پایدار، انتخاب یک مدل غیر-استدلالی درشت‌تر است.
 
 ### دربارهٔ سه‌حالته بودنِ اعتبارسنجی معنایی (۲.۱)
 
