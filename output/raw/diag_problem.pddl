@@ -1,0 +1,6 @@
+(define (problem tiny-1)
+  (:domain tiny)
+  (:objects box - thing a b - place)
+  (:init (at box a))
+  (:goal (at box b))
+)

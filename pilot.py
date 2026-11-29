@@ -90,7 +90,8 @@ def run(
     print("وضعیت خط لوله")
     print("=" * 68)
     print(f"  مدل معلم            : {status['model']}")
-    print(f"  Fast Downward       : {'✓ در دسترس' if status['fast_downward'] else '✗ در دسترس نیست'}")
+    print(f"  دستور Fast Downward : {status.get('fast_downward_cmd') or '✗ پیدا نشد'}")
+    print(f"  برنامه‌ریز پشتیبان  : {'✓ فعال' if status['strips_fallback'] else '✗'}")
     print(f"  PyVAL (نحوی)        : {'✓ در دسترس' if status['pyval'] else '— نیست (از بازرسی ساختاری استفاده می‌شود)'}")
     print(f"  پرامپت‌ها            : {'✓' if status['prompts_ready'] else '✗ اجرا کنید: python setup_prompts.py'}")
     print(f"  Few-shot            : {'✓' if status['few_shot_loaded'] else '✗ اجرا کنید: python setup_prompts.py'}")
@@ -100,8 +101,13 @@ def run(
         return []
 
     if not status["fast_downward"]:
-        print("\n⚠ هشدار: Fast Downward پیدا نشد. اعتبارسنجی معنایی انجام نمی‌شود")
-        print("  و نمونه‌های «حل‌نشده» ممکن است به‌اشتباه موفق ثبت شوند.\n")
+        if status["strips_fallback"]:
+            print("\n⚠ Fast Downward پیدا نشد؛ اعتبارسنجی معنایی با «برنامه‌ریز پشتیبان»")
+            print("  (جست‌وجوی سطح‌اول خالص پایتون) انجام می‌شود. برای معیار رسمی،")
+            print("  اجرا کنید: python diagnose.py\n")
+        else:
+            print("\n⚠ هیچ برنامه‌ریزی در دسترس نیست؛ اعتبارسنجی معنایی انجام نمی‌شود")
+            print("  و نمونه‌ها با solution_found=null ثبت می‌شوند.\n")
 
     if not os.getenv(CFG.API_KEY_ENV):
         print(f"\n✗ متغیر محیطی {CFG.API_KEY_ENV} تنظیم نشده است. اجرا متوقف شد.")

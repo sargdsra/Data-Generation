@@ -41,7 +41,12 @@ from validators.sanitizer import (
     paren_balanced,
     structural_precheck,
 )
-from validators.semantic import check_solvability, fast_downward_available
+from validators.semantic import (
+    check_solvability,
+    describe_environment,
+    fast_downward_available,
+    strips_available,
+)
 from validators.syntactic import syntax_available, validate_syntax
 
 try:
@@ -448,8 +453,10 @@ def generate_pddl_with_validation(
         return None, f"syntax failed | {last_syntax_error[:400]}", meta
 
     # ---------- حلقه‌ی معنایی ----------
-    if not fast_downward_available():
-        meta["last_error"] = "Fast Downward در دسترس نیست؛ اعتبارسنجی معنایی انجام نشد."
+    if not fast_downward_available() and not strips_available():
+        meta["last_error"] = (
+            "هیچ برنامه‌ریزی در دسترس نیست؛ اعتبارسنجی معنایی انجام نشد."
+        )
         return (
             {
                 "domain": domain_text,
@@ -470,7 +477,8 @@ def generate_pddl_with_validation(
     for attempt in range(1, CFG.MAX_RETRIES_SEMANTIC + 1):
         meta["semantic_attempts"] = attempt
         solvable, log = check_solvability(domain_path, problem_path)
-        if solvable:
+
+        if solvable is True:
             return (
                 {
                     "domain": domain_text,
@@ -478,6 +486,23 @@ def generate_pddl_with_validation(
                     "solution_found": True,
                     "plan_cost": _parse_plan_cost(log),
                     "plan_log": log[:3000],
+                },
+                None,
+                meta,
+            )
+
+        # «نامشخص» یعنی نقص محیط، نه نقص داده. اصلاح بی‌فایده است و
+        # نباید نمونه را حل‌ناپذیر علامت زد.
+        if solvable is None:
+            meta["warning"] = "اعتبارسنجی معنایی نامشخص ماند: " + log[:300]
+            _log("  ⚠ اعتبارسنجی معنایی نامشخص — نمونه پذیرفته شد با هشدار")
+            return (
+                {
+                    "domain": domain_text,
+                    "problem": problem_text,
+                    "solution_found": None,
+                    "plan_cost": None,
+                    "plan_log": log[:1500],
                 },
                 None,
                 meta,
@@ -555,10 +580,13 @@ def _build_repair_prompt(
 # ==================================================================
 def pipeline_status() -> Dict[str, Any]:
     """وضعیت ابزارهای بیرونی و مدل، برای چاپ در ابتدای اجرا."""
+    env = describe_environment()
     return {
         "model": CFG.MODEL_TEACHER,
         "base_url": CFG.BASE_URL,
         "fast_downward": fast_downward_available(),
+        "fast_downward_cmd": env["fast_downward_cmd"],
+        "strips_fallback": strips_available(),
         "pyval": syntax_available(),
         "few_shot_loaded": os.path.isfile(CFG.FEW_SHOT_JSON),
         "prompts_ready": all(

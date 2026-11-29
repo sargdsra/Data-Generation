@@ -1,0 +1,10 @@
+(define (domain tiny)
+  (:requirements :strips :typing)
+  (:types place thing)
+  (:predicates (at ?x - thing ?p - place))
+  (:action move
+    :parameters (?x - thing ?from - place ?to - place)
+    :precondition (at ?x ?from)
+    :effect (and (not (at ?x ?from)) (at ?x ?to))
+  )
+)

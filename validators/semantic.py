@@ -1,17 +1,27 @@
 # -*- coding: utf-8 -*-
 """
-validators/semantic.py  —  اعتبارسنجی معنایی با Fast Downward (نسخه ۲)
-=======================================================================
-«اعتبار معنایی» در این پروژه یعنی: مسئله‌ی PDDL توسط یک برنامه‌ریز
-کلاسیک معتبر، قابل حل باشد. این تعریف، همان چیزی است که در گزارش فنی
-طراحی مجموعه‌داده به‌عنوان معیار «حل‌پذیری» معرفی شد.
+validators/semantic.py  —  اعتبارسنجی معنایی (نسخه ۲.۱)
+========================================================
+«اعتبار معنایی» در این پروژه یعنی: مسئله‌ی PDDL توسط یک برنامه‌ریز معتبر
+قابل حل باشد.
 
-سه حالت فراخوانی پشتیبانی می‌شود:
-  ۱) نصب pip:  python -m fast_downward
-  ۲) اسکریپت:  FAST_DOWNWARD_PATH=/path/to/fast-downward.py
-  ۳) روی PATH: FAST_DOWNWARD_PATH=fast-downward.py
+تغییرات ۲.۱ (پس از گزارش «همه حل‌ناپذیرند»)
+---------------------------------------------
+۱. **تفکیک قطعیِ «نامشخص» از «حل‌ناپذیر»**: پیش‌تر اگر فراخوانی Fast Downward
+   به هر دلیلی کار نمی‌کرد، خروجی `False` (حل‌ناپذیر) بود و ابزارهای بالادست
+   همه‌ی نمونه‌ها را رد می‌کردند. اکنون خروجی سه‌حالته است و «نامشخص» هرگز
+   به‌عنوان حل‌ناپذیر گزارش نمی‌شود.
 
-خروجی سه‌حالته: (True, ...) قابل حل / (False, ...) حل نشد / (None, ...) نامشخص
+۲. **تشخیص «برنامه‌ریز اصلاً اجرا نشد»**: اگر لاگ نه نشانه‌ی ترجمه داشته باشد
+   و نه نشانه‌ی جست‌وجو، نتیجه نامشخص است (نه شکست).
+
+۳. **رفع باگ اولویت عملگر** در انتخاب پیکربندی جست‌وجو.
+
+۴. **برنامه‌ریز پشتیبان**: در صورت نامشخص بودن نتیجه‌ی Fast Downward،
+   از `checkers/strips` (برنامه‌ریز خالص پایتون) استفاده می‌شود.
+
+۵. **تشخیص علت واقعی خطا**: پیام شامل نوع خطا (alias ناشناخته، خطای پایتون،
+   نبود فایل، تایم‌اوت) است تا ریشه‌یابی ممکن باشد.
 """
 from __future__ import annotations
 
@@ -20,7 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 try:
     from config import FAST_DOWNWARD_PATH, PLANNER_TIMEOUT
@@ -28,30 +38,55 @@ except ImportError:  # pragma: no cover
     FAST_DOWNWARD_PATH = ""
     PLANNER_TIMEOUT = 75
 
+try:
+    from .strips_checker import is_solvable as strips_is_solvable
+except ImportError:  # pragma: no cover
+    strips_is_solvable = None  # type: ignore
+
 SemanticResult = Tuple[Optional[bool], str]
 
-# دو پیکربندی: اول سریع (lama-first)، بعد مطمئن‌تر (astar + lmcut)
-_SEARCH_CONFIGS = [
-    ["--alias", "lama-first"],
-    ["--search", "astar(lmcut())"],
+# پیکربندی‌های جست‌وجو به‌ترتیب اولویت، با پرچم «کامل بودن».
+#   نکته‌ی مهم: lama-first و greedy جست‌وجوهای «ناقص» هستند؛ «راه‌حل پیدا نکرد»
+#   در آن‌ها اثبات حل‌ناپذیری نیست. فقط astar (کامل) می‌تواند حل‌ناپذیری را
+#   نتیجه بدهد. پیش‌تر همه‌ی پیکربندی‌ها یکسان تلقی می‌شدند و همین باعث
+#   گزارش نادرست «حل‌ناپذیر» برای همه‌ی نمونه‌ها بود.
+_SEARCH_CONFIGS: List[Tuple[List[str], bool]] = [
+    (["--alias", "lama-first"], False),
+    (["--alias", "lama"], False),
+    (["--search", "greedy(lmcut())"], False),
+    (["--search", "astar(lmcut())"], True),
 ]
 
+# نشانه‌های این‌که برنامه‌ریز واقعاً شروع به کار کرده است
+_TRANSLATOR_MARKERS = (
+    "running translator",
+    "translator command line",
+    "parsing...",
+    "translating task",
+    "generated",
+)
+_SEARCH_MARKERS = (
+    "searching",
+    "solution found",
+    "search stopped",
+    "plan cost",
+    "plan length",
+)
+_ALIAS_ERRORS = ("unknown alias", "invalid alias", "unknown search", "did you mean")
 
-def _base_command() -> Optional[list[str]]:
+
+def _base_command() -> Optional[List[str]]:
     """ساخت بخش ابتدایی دستور اجرای Fast Downward."""
     fd = (FAST_DOWNWARD_PATH or "").strip()
 
     if fd:
-        # حالت اسکریپت پایتون
         if fd.endswith(".py"):
             if os.path.isfile(fd):
                 return [sys.executable, fd]
-            # شاید روی PATH باشد
             found = shutil.which(fd)
             if found:
-                return [sys.executable, found] if found.endswith(".py") else [found]
+                return [sys.executable, found]
             return None
-        # حالت فایل اجرایی
         found = shutil.which(fd)
         if found:
             return [found]
@@ -59,14 +94,12 @@ def _base_command() -> Optional[list[str]]:
             return [fd]
         return None
 
-    # حالت نصب pip
     try:
         import fast_downward  # noqa: F401
         return [sys.executable, "-m", "fast_downward"]
     except Exception:
         pass
 
-    # آخرین تلاش: روی PATH
     found = shutil.which("fast-downward.py")
     if found:
         return [sys.executable, found]
@@ -78,66 +111,149 @@ def is_available() -> bool:
     return _base_command() is not None
 
 
+def _classify_failure(log: str) -> Tuple[str, bool]:
+    """
+    دسته‌بندی شکست. خروجی: (دلیل، آیا ارزش تلاش با پیکربندی دیگر را دارد؟)
+    """
+    low = log.lower()
+
+    if any(marker in low for marker in _ALIAS_ERRORS):
+        return "پیکربندی جست‌وجو در این نسخه پشتیبانی نمی‌شود", True
+
+    if "modulenotfounderror" in low or "importerror" in low or "traceback" in low:
+        return "خطای اجرای پایتون هنگام فراخوانی برنامه‌ریز", False
+
+    if re.search(r"(parse error|parsing failed|syntax error|undeclared|unknown requirement)",
+                 log, re.IGNORECASE):
+        return "خطای پارس/ترجمه‌ی PDDL", False
+
+    if "timeout" in low or "timed out" in low:
+        return "تایم‌اوت برنامه‌ریزی", True
+
+    started = (
+        any(m in low for m in _TRANSLATOR_MARKERS)
+        or any(m in low for m in _SEARCH_MARKERS)
+    )
+    if not started:
+        return "برنامه‌ریز هیچ خروجی شناخته‌شده‌ای تولید نکرد", False
+
+    return "جست‌وجو پایان یافت بدون یافتن راه‌حل", True
+
+
+def _run_once(base: List[str], domain_path: str, problem_path: str,
+              search_args: List[str], timeout: int) -> Tuple[Optional[bool], str, bool]:
+    """
+    یک اجرای Fast Downward.
+    خروجی: (status, log, retry_with_other_config)
+    """
+    cmd = base + [domain_path, problem_path] + search_args
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
+            cwd=os.path.dirname(os.path.abspath(domain_path)) or ".",
+        )
+    except FileNotFoundError:
+        return None, "فایل اجرایی Fast Downward یافت نشد", False
+    except subprocess.TimeoutExpired:
+        return None, f"PLANNER_TIMEOUT: بیش از {timeout} ثانیه", True
+    except OSError as exc:
+        return None, f"خطای سیستم‌عامل: {exc}", False
+
+    log = (proc.stdout or "") + (proc.stderr or "")
+
+    if "solution found" in log.lower():
+        return True, log, False
+
+    reason, retry = _classify_failure(log)
+    header = f"[Fast Downward | {' '.join(search_args)}] {reason}"
+    return None, header + "\n" + log, retry
+
+
 def check_solvability(
     domain_path: str,
     problem_path: str,
     timeout: int = PLANNER_TIMEOUT,
+    allow_strips_fallback: bool = True,
 ) -> SemanticResult:
     """
-    اجرای Fast Downward روی یک جفت فایل PDDL و بررسی وجود راه‌حل.
+    بررسی حل‌پذیری یک مسئله‌ی PDDL.
 
-    خروجی: (status, log)
-        status = True  → راه‌حل پیدا شد (log شامل «Solution found» است)
-        status = False → راه‌حل پیدا نشد یا خطای پارس/ترجمه
-        status = None  → Fast Downward در دسترس نیست
+    خروجی: (status, message)
+        True  → راه‌حل پیدا شد
+        False → قطعاً حل‌ناپذیر (فضای حالت جست‌وجو شد یا خطای پارس)
+        None  → نامشخص (ابزار در دسترس نیست / اجرا نشد / سقف زمان)
     """
     base = _base_command()
-    if base is None:
-        return None, "Fast Downward در دسترس نیست."
+    diagnostic: List[str] = []
+    search_exhausted_complete = False   # فقط با پیکربندیِ کامل اثبات می‌شود
+    any_attempt_executed = False
 
-    last_log = ""
-    for search_args in _SEARCH_CONFIGS:
-        cmd = base + [domain_path, problem_path] + search_args
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                encoding="utf-8",
-                errors="replace",
-                cwd=os.path.dirname(os.path.abspath(domain_path)) or ".",
+    if base is not None:
+        for search_args, is_complete in _SEARCH_CONFIGS:
+            status, log, retry = _run_once(
+                base, domain_path, problem_path, search_args, timeout
             )
-        except FileNotFoundError:
-            return None, "اجرای Fast Downward ممکن نبود (فایل اجرایی یافت نشد)."
-        except subprocess.TimeoutExpired:
-            last_log = (
-                f"PLANNER_TIMEOUT: زمان برنامه‌ریزی بیش از {timeout} ثانیه شد. "
-                f"مسئله ممکن است بیش از حد پیچیده یا حل‌ناپذیر باشد."
-            )
-            continue
+            diagnostic.append(log)
+            if status is True:
+                return True, log
 
-        log = (proc.stdout or "") + (proc.stderr or "")
-        last_log = log
+            if log and "خطای پارس/ترجمه" in log:
+                return False, log
 
-        if "Solution found" in log or "solution found" in log:
-            return True, log
+            no_solution = log and "جست‌وجو پایان یافت بدون یافتن راه‌حل" in log
+            if no_solution:
+                any_attempt_executed = True
+                if is_complete:
+                    search_exhausted_complete = True
+                    break
+                # پیکربندی ناقص → پیکربندی کامل‌تر را امتحان کن
+                continue
 
-        # اگر خطای «alias ناشناخته» بود، پیکربندی بعدی را امتحان کن
-        if "unknown alias" in log.lower() or "invalid" in log.lower() and "--alias" in cmd:
-            continue
+            if log:
+                any_attempt_executed = True
 
-        # خطای ترجمه/پارس → قطعاً مسئله معتبر نیست
-        if re.search(r"(Parsing failed|parse error|Undeclared|unknown requirement)",
-                     log, re.IGNORECASE):
-            return False, log
+            if not retry:
+                break
+    else:
+        diagnostic.append("[Fast Downward] در دسترس نیست.")
 
-        # هیچ راه‌حلی پیدا نشد
-        if "Solution found" not in log:
-            return False, log
+    if search_exhausted_complete:
+        return False, "\n---\n".join(diagnostic)
 
-    return False, last_log
+    # ---------- برنامه‌ریز پشتیبان (خالص پایتون) ----------
+    if allow_strips_fallback and strips_is_solvable is not None:
+        fallback, fb_msg = strips_is_solvable(domain_path, problem_path)
+        diagnostic.append("[برنامه‌ریز پشتیبان] " + fb_msg)
+        if fallback is True:
+            return True, fb_msg + "\n---\n" + "\n".join(diagnostic)
+        if fallback is False:
+            return False, fb_msg + "\n---\n" + "\n".join(diagnostic)
+
+    # هیچ نتیجه‌ی قطعی‌ای به‌دست نیامد → «نامشخص»، نه «حل‌ناپذیر»
+    prefix = "" if any_attempt_executed else "اجرای هیچ برنامه‌ریزی ممکن نشد.\n"
+    return None, prefix + "\n---\n".join(diagnostic)
 
 
 def fast_downward_available() -> bool:
     return is_available()
+
+
+def strips_available() -> bool:
+    return strips_is_solvable is not None
+
+
+def describe_environment() -> dict:
+    """اطلاعات تشخیصی برای لاگ و گزارش."""
+    base = _base_command()
+    return {
+        "fast_downward_cmd": " ".join(base) if base else None,
+        "fast_downward_available": base is not None,
+        "strips_fallback_available": strips_is_solvable is not None,
+        "python_executable": sys.executable,
+        "env_FAST_DOWNWARD_PATH": FAST_DOWNWARD_PATH or "(خالی)",
+    }
