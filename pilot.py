@@ -38,6 +38,7 @@ from generate import (
     generate_description,
     generate_pddl_with_validation,
     pipeline_status,
+    teacher_for_index,
 )
 
 CFG.ensure_dirs()
@@ -91,6 +92,12 @@ def run(
     print("وضعیت خط لوله")
     print("=" * 68)
     print(f"  مدل معلم            : {status['model']}")
+    if status.get("multi_teacher"):
+        for model, weight in status["teachers"]:
+            print(f"      • {model}  (وزن {weight})")
+    print(f"  fallback روتر       : "
+          f"{'✓ ' + status['router_fallback'][1] if status['router_fallback'][0] else '— خاموش'}")
+    print(f"  بذرهای صحنه         : {status['scene_variants']}")
     print(f"  دستور Fast Downward : {status.get('fast_downward_cmd') or '✗ پیدا نشد'}")
     print(f"  برنامه‌ریز پشتیبان  : {'✓ فعال' if status['strips_fallback'] else '✗'}")
     print(f"  PyVAL (نحوی)        : {'✓ در دسترس' if status['pyval'] else '— نیست (از بازرسی ساختاری استفاده می‌شود)'}")
@@ -126,6 +133,7 @@ def run(
 
     run_stamp = datetime.now().isoformat(timespec="seconds")
     new_records: List[Dict[str, Any]] = []
+    global_index = 0   # شماره‌ی سراسری سناریو → انتخاب قطعی teacher/پیچیدگی/صحنه
 
     for domain in domains:
         print("-" * 68)
@@ -139,17 +147,23 @@ def run(
             record: Dict[str, Any] = {
                 "domain": domain,
                 "scenario_index": idx,
+                "global_index": global_index,
                 "run_timestamp": run_stamp,
+                "teacher": teacher_for_index(global_index),
                 "description": None,
                 "pddl": None,
                 "status": "failed",
                 "error": None,
                 "meta": {},
             }
+            current_index = global_index
+            global_index += 1
 
             try:
                 # ---------- مرحله ۱ ----------
-                description, desc_meta = generate_description(domain)
+                description, desc_meta = generate_description(
+                    domain, index=current_index, teacher=record["teacher"]
+                )
                 record["meta"]["description"] = desc_meta
 
                 if description is None:
@@ -160,11 +174,13 @@ def run(
                     )
                     print("  ✗ توصیف معتبر تولید نشد")
                 else:
-                    print(f"  ✓ توصیف ({len(description)} کاراکتر)")
+                    print(f"  ✓ توصیف ({len(description)} کاراکتر) | "
+                          f"پیچیدگی={desc_meta.get('complexity')}")
 
                     # ---------- مرحله ۲ ----------
                     pair, error, pddl_meta = generate_pddl_with_validation(
-                        description, domain
+                        description, domain,
+                        index=current_index, teacher=record["teacher"],
                     )
                     record["description"] = description
                     record["meta"]["pddl"] = pddl_meta

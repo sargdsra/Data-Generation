@@ -64,15 +64,42 @@ _CALL_COUNTER = 0
 MODEL_USAGE: List[Dict[str, Any]] = []   # ثبت مدل واقعی هر تماس
 ATTEMPT_LOG: List[str] = []              # علت پاسخ‌های خالی/ناموفق
 
-# بذرهای تنوع برای جلوگیری از تکرار سناریوها
-_SCENE_VARIANTS = [
-    "زمین کوهستانی و دید محدود",
-    "زمین شهری و درگیری نزدیک",
-    "بیابان باز و دید وسیع",
-    "جنگل و اختلال در ارتباطات رادیویی",
-    "شب و کاهش کارآمدی حسگرها",
-    "باران شدید و کاهش دقت هدف‌گیری",
-]
+# بذرهای تنوع صحنه از config خوانده می‌شوند (۱۸ بذر)
+_SCENE_VARIANTS = CFG.SCENE_VARIANTS
+
+
+# ==================================================================
+#  انتخاب teacher (تک‌مدلی یا چند‌مدلی با سهمیه‌ی ثابت)
+# ==================================================================
+def teacher_for_index(index: int) -> str:
+    """
+    انتخاب قطعی teacher بر اساس شماره‌ی سناریو.
+
+    - اگر CFG.TEACHERS خالی باشد → حالت تک‌مدلی (baseline) با MODEL_TEACHER.
+    - در غیر این صورت → انتخاب دوره‌ای وزنی و **قطعی** (نه تصادفی)،
+      تا توزیع teacher قابل بازتولید و قابل گزارش باشد.
+
+    مثال با وزن‌های [6, 3, 1]: ۶۰٪ اول، ۳۰٪ دوم، ۱۰٪ سوم.
+    """
+    if not CFG.TEACHERS:
+        return CFG.MODEL_TEACHER
+
+    weighted: List[str] = []
+    for model, weight in CFG.TEACHERS:
+        weighted.extend([model] * max(int(weight), 0))
+    if not weighted:
+        return CFG.MODEL_TEACHER
+    return weighted[index % len(weighted)]
+
+
+def complexity_for_index(index: int) -> str:
+    """سطح پیچیدگی قطعی و چرخه‌ای، مطابق توزیع ۳۰/۴۰/۳۰."""
+    return CFG.COMPLEXITY_CYCLE[index % len(CFG.COMPLEXITY_CYCLE)]
+
+
+def variant_for_index(index: int) -> str:
+    """بذر صحنه‌ی قطعی و چرخه‌ای (قابل بازتولید)."""
+    return CFG.SCENE_VARIANTS[index % len(CFG.SCENE_VARIANTS)]
 
 
 # ==================================================================
@@ -136,6 +163,7 @@ def call_llm(
     temperature: float,
     max_tokens: int,
     tag: str = "",
+    model: Optional[str] = None,
 ) -> Tuple[Optional[str], Dict[str, Any]]:
     """
     یک تماس با مدل زبانی، با backoff نمایی برای 429 و بازآزمون هوشمند.
@@ -150,11 +178,14 @@ def call_llm(
     """
     global _CALL_COUNTER
 
+    requested_model = model or CFG.MODEL_TEACHER
     meta: Dict[str, Any] = {
-        "tag": tag, "attempts": 0, "model": None, "len": 0, "finish_reason": None,
+        "tag": tag, "attempts": 0, "model": None, "requested_model": requested_model,
+        "len": 0, "finish_reason": None, "fallback_used": False,
     }
     client = _client()
     budget = max_tokens
+    used_fallback = False
 
     for attempt in range(1, CFG.MAX_RETRIES_LLM + 1):
         meta["attempts"] = attempt
@@ -166,7 +197,7 @@ def call_llm(
 
         try:
             response = client.chat.completions.create(
-                model=CFG.MODEL_TEACHER,
+                model=requested_model,
                 temperature=temperature,
                 max_tokens=budget,
                 messages=[{"role": "user", "content": prompt}],
@@ -177,6 +208,15 @@ def call_llm(
             body = getattr(exc, "body", None)
             text = str(exc)
             if status == 429 or "429" in text or "rate" in text.lower():
+                # اگر مدل اصلی محدود شده و fallback مجاز است، یک‌بار امتحان کن
+                if (CFG.ENABLE_ROUTER_FALLBACK and not used_fallback
+                        and requested_model != CFG.ROUTER_FALLBACK_MODEL):
+                    used_fallback = True
+                    meta["fallback_used"] = True
+                    requested_model = CFG.ROUTER_FALLBACK_MODEL
+                    _log(f"  ↪ 429 از مدل اصلی؛ تغییر موقت به "
+                         f"{CFG.ROUTER_FALLBACK_MODEL} [{tag}]")
+                    continue
                 wait = min(2 ** attempt * 5, CFG.MAX_BACKOFF_SECONDS)
                 _log(f"  ⚠ 429 (محدودیت نرخ). مکث {wait}s … [{tag}]")
                 time.sleep(wait)
@@ -293,6 +333,7 @@ def build_description_prompt(
     constraints: str,
     variant: str,
     example_description: Optional[str],
+    complexity: Optional[str] = None,
 ) -> str:
     """ساخت پرامپت مرحله ۱."""
     parts: List[str] = [load_text(CFG.PROMPT_DESCRIPTION)]
@@ -303,9 +344,16 @@ def build_description_prompt(
             "---\n" + example_description.strip() + "\n---"
         )
 
+    complexity_line = ""
+    if complexity and complexity in CFG.COMPLEXITY_LEVELS:
+        complexity_line = (
+            f"سطح پیچیدگی الزامی: {complexity} — {CFG.COMPLEXITY_LEVELS[complexity]}\n"
+        )
+
     parts.append(
         f"دامنه‌ی هدف: {domain}\n"
         f"ویژگی صحنه: {variant}\n"
+        f"{complexity_line}"
         f"محدودیت‌های اضافی: {constraints or 'ندارد'}\n\n"
         "حالا یک سناریوی تازه و متفاوت با نمونه‌های قبلی بنویس. "
         "دقیقاً شش بخش الزامی را با همان سرتیترها بیاور. هیچ کدی ننویس."
@@ -317,24 +365,34 @@ def generate_description(
     domain: str,
     constraints: str = "",
     variant: Optional[str] = None,
+    index: int = 0,
+    teacher: Optional[str] = None,
 ) -> Tuple[Optional[str], Dict[str, Any]]:
     """
     تولید و اعتبارسنجی توصیف طبیعی سناریو.
 
-    در صورت نامعتبر بودن پاسخ، با یک یادآوری اصلاحی دوباره تلاش می‌شود
-    (حداکثر MAX_ATTEMPTS_DESCRIPTION بار).
+    index برای انتخاب قطعی teacher و سطح پیچیدگی استفاده می‌شود؛
+    teacher در صورت ارسال، بر انتخاب خودکار اولویت دارد.
     """
     few_shot = load_few_shot()
     examples = few_shot.get(domain) or []
     example_description = examples[0]["description"] if examples else None
 
-    variant = variant or random.choice(_SCENE_VARIANTS)
-    meta: Dict[str, Any] = {"attempts": 0, "models": [], "reason": ""}
+    variant = variant or variant_for_index(index)
+    complexity = complexity_for_index(index)
+    chosen_teacher = teacher or teacher_for_index(index)
+
+    meta: Dict[str, Any] = {
+        "attempts": 0, "models": [], "reason": "",
+        "teacher": chosen_teacher, "complexity": complexity, "variant": variant,
+    }
 
     correction = ""
     for attempt in range(1, CFG.MAX_ATTEMPTS_DESCRIPTION + 1):
         meta["attempts"] = attempt
-        prompt = build_description_prompt(domain, constraints, variant, example_description)
+        prompt = build_description_prompt(
+            domain, constraints, variant, example_description, complexity
+        )
         if correction:
             prompt += "\n\nاصلاحیه‌ی اجباری: " + correction
 
@@ -343,9 +401,12 @@ def generate_description(
             temperature=CFG.TEMPERATURE_DESCRIPTION,
             max_tokens=CFG.MAX_TOKENS_DESCRIPTION,
             tag=f"desc:{domain}#{attempt}",
+            model=chosen_teacher,
         )
         if call_meta.get("model"):
             meta["models"].append(call_meta["model"])
+        if call_meta.get("fallback_used"):
+            meta["fallback_used"] = True
 
         ok, reason = is_valid_description(text)
         if ok:
@@ -439,6 +500,8 @@ def _parse_plan_cost(log: str) -> Optional[int]:
 def generate_pddl_with_validation(
     description: str,
     domain: str,
+    index: int = 0,
+    teacher: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str], Dict[str, Any]]:
     """
     تولید جفت PDDL از یک توصیف طبیعی، با حلقه‌ی تولید-اعتبارسنجی-اصلاح.
@@ -448,11 +511,13 @@ def generate_pddl_with_validation(
         error  = None در صورت موفقیت، در غیر این صورت پیام دقیق
         meta   = فراداده‌ی تشخیصی (تعداد تلاش، مدل‌ها، پیام آخرین خطا)
     """
+    chosen_teacher = teacher or teacher_for_index(index)
     meta: Dict[str, Any] = {
         "syntax_attempts": 0,
         "semantic_attempts": 0,
         "models": [],
         "last_error": "",
+        "teacher": chosen_teacher,
     }
 
     # ---------- تولید اولیه ----------
@@ -462,6 +527,7 @@ def generate_pddl_with_validation(
         temperature=CFG.TEMPERATURE_PDDL,
         max_tokens=CFG.MAX_TOKENS_PDDL,
         tag=f"pddl:{domain}",
+        model=chosen_teacher,
     )
     if call_meta.get("model"):
         meta["models"].append(call_meta["model"])
@@ -496,6 +562,7 @@ def generate_pddl_with_validation(
             temperature=CFG.TEMPERATURE_PDDL,
             max_tokens=CFG.MAX_TOKENS_PDDL,
             tag=f"pddl-repair-syn:{domain}#{attempt}",
+            model=chosen_teacher,
         )
         if call_meta.get("model"):
             meta["models"].append(call_meta["model"])
@@ -577,6 +644,7 @@ def generate_pddl_with_validation(
             temperature=CFG.TEMPERATURE_PDDL,
             max_tokens=CFG.MAX_TOKENS_PDDL,
             tag=f"pddl-repair-sem:{domain}#{attempt}",
+            model=chosen_teacher,
         )
         if call_meta.get("model"):
             meta["models"].append(call_meta["model"])
@@ -638,8 +706,13 @@ def _build_repair_prompt(
 def pipeline_status() -> Dict[str, Any]:
     """وضعیت ابزارهای بیرونی و مدل، برای چاپ در ابتدای اجرا."""
     env = describe_environment()
+    multi = bool(CFG.TEACHERS)
     return {
-        "model": CFG.MODEL_TEACHER,
+        "model": CFG.MODEL_TEACHER if not multi else "چند-teacher (stratified)",
+        "teachers": CFG.TEACHERS,
+        "multi_teacher": multi,
+        "router_fallback": (CFG.ENABLE_ROUTER_FALLBACK, CFG.ROUTER_FALLBACK_MODEL),
+        "scene_variants": len(CFG.SCENE_VARIANTS),
         "base_url": CFG.BASE_URL,
         "fast_downward": fast_downward_available(),
         "fast_downward_cmd": env["fast_downward_cmd"],
