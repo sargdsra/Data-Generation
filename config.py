@@ -141,8 +141,16 @@ COMPLEXITY_CYCLE = ["پایین", "متوسط", "بالا", "متوسط", "پا�
 TEACHERS: list = []
 
 # اگر teacher اصلی خطای 429/پاسخ خالی داد، به این مدل برگرد (ثبت می‌شود).
-ENABLE_ROUTER_FALLBACK = True
-ROUTER_FALLBACK_MODEL = "openrouter/free"
+# با متغیر محیطی هم قابل کنترل است:  ENABLE_ROUTER_FALLBACK=0
+def _env_flag(name: str, default: bool = True) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+ENABLE_ROUTER_FALLBACK = _env_flag("ENABLE_ROUTER_FALLBACK", True)
+ROUTER_FALLBACK_MODEL = os.getenv("ROUTER_FALLBACK_MODEL", "openrouter/free")
 
 # ------------------------------------------------------------------
 # ۷) آماده‌سازی پوشه‌ها

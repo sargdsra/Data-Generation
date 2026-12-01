@@ -51,10 +51,11 @@ SemanticResult = Tuple[Optional[bool], str]
 #   نتیجه بدهد. پیش‌تر همه‌ی پیکربندی‌ها یکسان تلقی می‌شدند و همین باعث
 #   گزارش نادرست «حل‌ناپذیر» برای همه‌ی نمونه‌ها بود.
 _SEARCH_CONFIGS: List[Tuple[List[str], bool]] = [
-    (["--alias", "lama-first"], False),
-    (["--alias", "lama"], False),
-    (["--search", "greedy(lmcut())"], False),
+    # astar کامل است → حکم قطعی می‌دهد و در صورت حل، Plan cost واقعی دارد.
     (["--search", "astar(lmcut())"], True),
+    # پیکربندی‌های سریع‌تر و ناقص، به‌عنوان مسیر جایگزین
+    (["--alias", "lama-first"], False),
+    (["--search", "greedy(lmcut())"], False),
 ]
 
 # نشانه‌های این‌که برنامه‌ریز واقعاً شروع به کار کرده است

@@ -493,8 +493,30 @@ def _syntax_check(domain_text: str, problem_text: str, tag: str) -> Tuple[bool, 
 
 
 def _parse_plan_cost(log: str) -> Optional[int]:
+    """
+    استخراج هزینه/طول پلن از لاگ اعتبارسنج.
+
+    - اگر Fast Downward حل کرده باشد: «Plan cost: N»
+    - اگر برنامه‌ریز پشتیبان (STRIPS) حل کرده باشد: تعداد گام‌های زنجیره
+    """
     m = re.search(r"Plan cost:\s*(\d+)", log)
-    return int(m.group(1)) if m else None
+    if m:
+        return int(m.group(1))
+    m2 = re.search(r"پلن یافت شد\s*→\s*(.+)", log)
+    if m2:
+        steps = [s.strip() for s in m2.group(1).split("→") if s.strip()]
+        return len(steps) if steps else None
+    return None
+
+
+def _validated_by(log: str) -> str:
+    """کدام ابزار حکم نهایی را داده است؟ (برای گزارش و تفکیک آماری)"""
+    low = log.lower()
+    if "solution found" in low:
+        return "fast-downward"
+    if "strips" in low:
+        return "strips-fallback"
+    return "unknown"
 
 
 def generate_pddl_with_validation(
@@ -609,6 +631,7 @@ def generate_pddl_with_validation(
                     "problem": problem_text,
                     "solution_found": True,
                     "plan_cost": _parse_plan_cost(log),
+                    "validated_by": _validated_by(log),
                     "plan_log": log[:3000],
                 },
                 None,

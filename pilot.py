@@ -193,7 +193,8 @@ def run(
                         record["status"] = "success"
                         record["pddl"] = pair
                         cost = pair.get("plan_cost")
-                        print(f"  ✓ PDDL معتبر  (هزینه‌ی پلن: {cost})")
+                        by = pair.get("validated_by", "?")
+                        print(f"  ✓ PDDL معتبر  (طول پلن: {cost} | اعتبارسنج: {by})")
 
             except Exception as exc:  # noqa: BLE001
                 record["status"] = "crashed"
@@ -261,6 +262,16 @@ def print_summary(
             print(f"    [{cnt:>2}x] {key}")
     else:
         print("    —")
+
+    # ---- تفکیک ابزار اعتبارسنج (برای گزارش) ----
+    by_tool = Counter(
+        (r.get("pddl") or {}).get("validated_by", "?")
+        for r in new_records if r["status"] == "success"
+    )
+    if by_tool:
+        print("\n  اعتبارسنج معنایی موفق‌ها:")
+        for tool, cnt in by_tool.most_common():
+            print(f"    {cnt:>3}x  {tool}")
 
     if MODEL_USAGE:
         print("\n  مدل‌های واقعی استفاده‌شده (برای گزارش):")
