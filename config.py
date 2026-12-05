@@ -141,6 +141,17 @@ COMPLEXITY_CYCLE = ["پایین", "متوسط", "بالا", "متوسط", "پا�
 #   ]
 TEACHERS: list = []
 
+# ترکیب teacherها را می‌توان بدون ویرایش فایل، از متغیر محیطی هم داد:
+#   os.environ["TEACHERS_JSON"] = '[["model-a:free",1],["model-b:free",1]]'
+_TEACHERS_JSON = os.getenv("TEACHERS_JSON", "").strip()
+if _TEACHERS_JSON:
+    try:
+        import json as _json
+        _parsed = _json.loads(_TEACHERS_JSON)
+        TEACHERS = [(str(m), int(w)) for m, w in _parsed]
+    except Exception as _exc:  # noqa: BLE001
+        print(f"⚠ TEACHERS_JSON نامعتبر است و نادیده گرفته شد: {_exc}")
+
 # اگر teacher اصلی خطای 429/پاسخ خالی داد، به این مدل برگرد (ثبت می‌شود).
 # با متغیر محیطی هم قابل کنترل است:  ENABLE_ROUTER_FALLBACK=0
 def _env_flag(name: str, default: bool = True) -> bool:
