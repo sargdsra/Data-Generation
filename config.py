@@ -42,6 +42,7 @@ MAX_TOKENS_CEILING = 8000
 # ۳) بودجه‌ی تلاش (Retry Budget)
 # ------------------------------------------------------------------
 MAX_RETRIES_LLM = 4          # تلاش مجدد برای خطای شبکه/نرخ/پاسخ خالی
+MAX_RETRIES_PARSE = 3        # تلاش مجدد وقتی خروجی قابل تجزیه نیست
 MAX_ATTEMPTS_DESCRIPTION = 3 # تلاش برای گرفتن یک توصیف معتبر
 MAX_RETRIES_SYNTAX = 3       # تلاش برای اصلاح خطای نحوی PDDL
 MAX_RETRIES_SEMANTIC = 4     # تلاش برای اصلاح خطای حل‌ناپذیری

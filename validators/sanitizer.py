@@ -138,6 +138,43 @@ def _find_pair_in_obj(obj: Any) -> Optional[Tuple[str, str]]:
     return None
 
 
+def _balanced_from(text: str, start: int) -> Optional[str]:
+    """استخراج بلوک متوازن شروع‌شده از موقعیت start."""
+    depth = 0
+    for i in range(start, len(text)):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+    return None
+
+
+def _extract_by_markers(text: str) -> Optional[Tuple[str, str]]:
+    """
+    استخراج دامنه و مسئله با جست‌وجوی مستقیم نشانه‌ها و شمارش پرانتز.
+
+    این روش مقاوم‌تر از تقسیم به بلوک‌های سطح‌اول است و موارد زیر را هم
+    پوشش می‌دهد:
+      - JSON نامعتبر که هر دو تعریف داخل یک رشته دارند
+      - متنی که هر دو تعریف را پشت‌سرهم دارد
+      - متنی که تعریف مسئله پیش از دامنه آمده
+    """
+    if not text:
+        return None
+    dom_m = re.search(r"\(\s*define\s*\(\s*domain\b", text, re.IGNORECASE)
+    prb_m = re.search(r"\(\s*define\s*\(\s*problem\b", text, re.IGNORECASE)
+    if not (dom_m and prb_m):
+        return None
+    domain_block = _balanced_from(text, dom_m.start())
+    problem_block = _balanced_from(text, prb_m.start())
+    if domain_block and problem_block:
+        return domain_block, problem_block
+    return None
+
+
 def extract_pddl_pair(text: Optional[str]) -> Optional[Tuple[str, str]]:
     """
     تلاش چندلایه برای بیرون‌کشیدن جفت (domain, problem) از پاسخ مدل.
@@ -177,7 +214,13 @@ def extract_pddl_pair(text: Optional[str]) -> Optional[Tuple[str, str]]:
         except (json.JSONDecodeError, TypeError, ValueError):
             pass
 
-    # --- تلاش ۳: استخراج بلوک‌های PDDL متوازن
+    # --- تلاش ۳: استخراج مستقیم بر پایه‌ی نشانه‌ها و شمارش پرانتز
+    #            (مقاوم‌ترین روش؛ JSON خراب و متن آزاد را هم پوشش می‌دهد)
+    by_markers = _extract_by_markers(cleaned)
+    if by_markers:
+        return by_markers
+
+    # --- تلاش ۴: استخراج بلوک‌های PDDL متوازن
     domain_block = None
     problem_block = None
     for block in balanced_slices(cleaned):

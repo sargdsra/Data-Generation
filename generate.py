@@ -519,6 +519,31 @@ def _validated_by(log: str) -> str:
     return "unknown"
 
 
+def _build_parse_retry_prompt(description: str, bad_output: str) -> str:
+    """
+    پرامپت اصلاح برای وقتی که خروجی مدل قابل تجزیه نبود.
+
+    مشکل رایج: مدل هر دو تعریف را در یک رشته می‌گذارد، یا JSON را با
+    کلیدهای دیگر می‌دهد، یا متن توضیحی اضافه می‌کند.
+    """
+    sample = (bad_output or "")[:800]
+    return (
+        load_text(CFG.PROMPT_PDDL)
+        + "\n\n=== هشدار ===\n"
+        "پاسخ قبلی تو قابل تجزیه نبود. خروجی باید **دقیقاً** یک شیء JSON باشد "
+        "با دو کلید رشته‌ای جداگانه: \"domain\" و \"problem\".\n"
+        "هر کلید باید فقط یک تعریف کامل PDDL داشته باشد — نه هر دو در یک رشته، "
+        "و نه متن توضیحی بیرون از JSON.\n\n"
+        "=== نمونه‌ای از خروجی نامعتبر قبلی (این کار را تکرار نکن) ===\n"
+        f"{sample}\n"
+        "=== پایان نمونه ===\n\n"
+        "=== توصیف سناریو ===\n"
+        f"{description.strip()}\n"
+        "=== پایان توصیف ===\n\n"
+        'اکنون فقط JSON برگردان: {"domain": "<PDDL دامنه>", "problem": "<PDDL مسئله>"}'
+    )
+
+
 def generate_pddl_with_validation(
     description: str,
     domain: str,
@@ -542,7 +567,7 @@ def generate_pddl_with_validation(
         "teacher": chosen_teacher,
     }
 
-    # ---------- تولید اولیه ----------
+    # ---------- تولید اولیه + تلاش مجدد برای خروجی غیرقابل‌تجزیه ----------
     prompt = build_pddl_prompt(description, domain)
     text, call_meta = call_llm(
         prompt,
@@ -553,13 +578,42 @@ def generate_pddl_with_validation(
     )
     if call_meta.get("model"):
         meta["models"].append(call_meta["model"])
+
+    pair: Optional[Tuple[str, str]] = None
+    for parse_attempt in range(1, CFG.MAX_RETRIES_PARSE + 1):
+        meta["parse_attempts"] = parse_attempt
+
+        if not text:
+            meta["last_error"] = "مدل هیچ پاسخی نداد."
+            break
+
+        pair = extract_pddl_pair(text)
+        if pair:
+            break
+
+        # خروجی قابل تجزیه نبود → نمونه را برای ریشه‌یابی نگه دار و
+        # با یک دستور اصلاحی صریح دوباره درخواست کن.
+        meta["raw_sample"] = text[:600]
+        _log(f"  ⚠ خروجی غیرقابل‌تجزیه (تلاش {parse_attempt}) — درخواست مجدد")
+        if parse_attempt >= CFG.MAX_RETRIES_PARSE:
+            break
+
+        text, call_meta = call_llm(
+            _build_parse_retry_prompt(description, text),
+            temperature=CFG.TEMPERATURE_PDDL,
+            max_tokens=CFG.MAX_TOKENS_PDDL,
+            tag=f"pddl-reparse:{domain}#{parse_attempt}",
+            model=chosen_teacher,
+        )
+        if call_meta.get("model"):
+            meta["models"].append(call_meta["model"])
+
     if not text:
-        meta["last_error"] = "مدل هیچ پاسخی نداد."
+        meta.setdefault("last_error", "مدل هیچ پاسخی نداد.")
         return None, "phase1: no LLM output", meta
 
-    pair = extract_pddl_pair(text)
     if not pair:
-        meta["last_error"] = "خروجی مدل نه JSON معتبر بود و نه بلوک PDDL."
+        meta["last_error"] = "خروجی مدل نه JSON معتبر بود و نه بلوک PDDL (پس از چند تلاش)."
         return None, "phase1: output is neither JSON nor PDDL", meta
 
     domain_text, problem_text = clean_pair(*pair)
