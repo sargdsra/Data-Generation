@@ -133,7 +133,10 @@ def run(
 
     run_stamp = datetime.now().isoformat(timespec="seconds")
     new_records: List[Dict[str, Any]] = []
-    global_index = 0   # شماره‌ی سراسری سناریو → انتخاب قطعی teacher/پیچیدگی/صحنه
+    # شماره‌ی سراسری سناریو → انتخاب قطعی teacher/پیچیدگی/صحنه.
+    # از تعداد رکوردهای موجود ادامه می‌دهیم تا در اجراهای افزودنی،
+    # بذر صحنه و سطح پیچیدگی تکراری نشوند.
+    global_index = previous_count
 
     for domain in domains:
         print("-" * 68)
