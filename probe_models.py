@@ -39,108 +39,6 @@ PROBE_PROMPT = "پاسخ کوتاه بده: پایتخت فرانسه کجاست
 PROBE_MAX_TOKENS = 1200
 PROBE_MAX_TOKENS_RETRY = 2500
 
-# ------------------------------------------------------------------
-#  آزمون دامنه‌مرتبط: آیا مدل می‌تواند یک جفت PDDL معتبر بسازد؟
-#  این آزمون، برخلاف سؤال عمومی، مستقیماً توانایی مورد نیاز پروژه را می‌سنجد.
-# ------------------------------------------------------------------
-PDDL_PROBE_TASK = """یک توصیف عملیاتی کوتاه را به PDDL تبدیل کن.
-
-توصیف:
-[زمینه مأموریت] انتقال یک محموله از دپوی عقب به دپوی جلو.
-[وضعیت خودی] یک کامیون در دپوی عقب است.
-[وضعیت دشمن] تهدیدی گزارش نشده است.
-[محیط] دو دپو با یک محور راه به هم وصل‌اند.
-[محدودیت‌ها] محموله باید سالم برسد.
-[هدف عملیاتی] محموله در دپوی جلو تحویل شود.
-
-قواعد:
-- فقط از :strips و :typing و :negative-preconditions استفاده کن.
-- :precondition و :effect هر دو مفرد هستند.
-- خروجی فقط یک شیء JSON با دو کلید رشته‌ای "domain" و "problem".
-"""
-
-
-def probe_pddl(model_id: str) -> Dict[str, Any]:
-    """
-    آزمون دامنه‌مرتبط: تولید جفت PDDL و سنجش تجزیه‌پذیری + سلامت ساختاری.
-    """
-    try:
-        from openai import OpenAI
-    except ImportError:
-        print("✗ کتابخانه openai نصب نیست: pip install openai")
-        sys.exit(2)
-
-    from validators.sanitizer import (  # وارد کردن دیرهنگام
-        clean_pair,
-        extract_pddl_pair,
-        structural_precheck,
-    )
-
-    client = OpenAI(
-        api_key=_api_key(),
-        base_url=CFG.BASE_URL,
-        default_headers={"X-Title": "Military-SLM-Planning-Probe"},
-    )
-    started = time.time()
-    try:
-        resp = client.chat.completions.create(
-            model=model_id,
-            temperature=0.2,
-            max_tokens=PROBE_MAX_TOKENS_RETRY,
-            messages=[{"role": "user", "content": PDDL_PROBE_TASK}],
-            timeout=180,
-        )
-    except Exception as exc:  # noqa: BLE001
-        kind, detail = _classify_error(exc)
-        return {"model": model_id, "status": "error", "error_kind": kind,
-                "detail": detail[:300], "latency": round(time.time() - started, 1)}
-
-    if not getattr(resp, "choices", None):
-        return {"model": model_id, "status": "no_choices", "error_kind": "other",
-                "latency": round(time.time() - started, 1)}
-
-    choice = resp.choices[0]
-    msg = getattr(choice, "message", None)
-    content = (getattr(msg, "content", None) or "").strip()
-    finish = getattr(choice, "finish_reason", None)
-    usage = getattr(resp, "usage", None)
-    elapsed = round(time.time() - started, 1)
-
-    result: Dict[str, Any] = {
-        "model": model_id,
-        "served": getattr(resp, "model", None),
-        "finish": finish,
-        "content_chars": len(content),
-        "tokens_out": getattr(usage, "completion_tokens", None),
-        "latency": elapsed,
-    }
-
-    if not content:
-        result["status"] = "empty+length" if finish == "length" else "empty"
-        result["error_kind"] = "token_budget"
-        return result
-
-    pair = extract_pddl_pair(content)
-    if not pair:
-        result["status"] = "unparseable"
-        result["error_kind"] = "parse"
-        result["sample"] = content[:120].replace("\n", " ")
-        return result
-
-    dom, prb = clean_pair(*pair)
-    ok, why = structural_precheck(dom, prb)
-    if not ok:
-        result["status"] = "invalid_pddl"
-        result["error_kind"] = "structure"
-        result["detail"] = why
-        return result
-
-    result["status"] = "ok"
-    result["domain_bytes"] = len(dom)
-    result["problem_bytes"] = len(prb)
-    return result
-
-
 
 # ==================================================================
 #  کلید و فهرست مدل‌ها
@@ -356,10 +254,6 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="فقط چاپ فهرست مدل‌های رایگان")
     parser.add_argument("--test", type=str, default="", help="آزمون یک مدل مشخص")
     parser.add_argument("--raw", action="store_true", help="چاپ متن کامل خطاها")
-    parser.add_argument(
-        "--pddl", action="store_true",
-        help="آزمون دامنه‌مرتبط: آیا مدل یک جفت PDDL معتبر می‌سازد؟"
-    )
     args = parser.parse_args()
 
     print("=" * 76)
@@ -368,7 +262,7 @@ def main() -> int:
     print("=" * 76)
 
     if args.test:
-        res = (probe_pddl if args.pddl else probe_one)(args.test)
+        res = probe_one(args.test)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res["status"] == "ok" else 1
 
@@ -393,12 +287,11 @@ def main() -> int:
     results = []
     for i, mid in enumerate(targets, 1):
         print(f"\n[{i}/{len(targets)}] {mid}")
-        res = (probe_pddl if args.pddl else probe_one)(mid)
+        res = probe_one(mid)
         results.append(res)
 
         icon = {"ok": "✓", "empty": "✗", "empty+length": "✗",
-                "reasoning_only": "⚠", "error": "✗", "no_choices": "✗",
-                "unparseable": "✗", "invalid_pddl": "✗"}.get(res["status"], "?")
+                "reasoning_only": "⚠", "error": "✗", "no_choices": "✗"}.get(res["status"], "?")
         print(f"   {icon} status={res['status']} | finish={res.get('finish')} | "
               f"content={res.get('content_chars', 0)}ch | "
               f"reasoning={res.get('reasoning_chars', 0)}ch | "
