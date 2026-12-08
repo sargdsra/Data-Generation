@@ -141,6 +141,29 @@ def mode_train(args):
     steps_per_epoch = max(1, len(train_rows) // max(1, args.batch_size * args.grad_accum))
     total_steps = steps_per_epoch * args.epochs
 
+    # ── سازگاری نسخه‌ها ────────────────────────────────────────────────
+    # transformers 5.x پارامترهای `warmup_ratio` و `evaluation_strategy` را حذف کرده و
+    # چند آرگومان دیگر تغییر نام داده‌اند. به‌جای فرض نسخه، آرگومان‌های پشتیبانی‌شده
+    # را از خودِ TrainingArguments می‌پرسیم و در صورت نبود، معادل را می‌سازیم.
+    import inspect
+    from transformers import TrainingArguments as _TA
+
+    _accepted = set(inspect.signature(_TA.__init__).parameters)
+    # نسخه‌های قدیمی‌تر امضا ندارند؛ در آن حالت همه را بپذیر
+    if not _accepted or _accepted == {"self"}:
+        _accepted = set(getattr(_TA, "__dataclass_fields__", {}))
+
+    def _pick(**candidates):
+        """اولین کلیدِ پشتیبانی‌شده را برمی‌گرداند."""
+        for key, val in candidates.items():
+            if key in _accepted:
+                return {key: val}
+        return {}
+
+    # نسبت warmup → گام، تا در نسخه‌های بدون warmup_ratio هم همان اثر حفظ شود
+    _warmup_ratio = 0.05
+    _warmup_kwargs = _pick(warmup_ratio=_warmup_ratio, warmup_steps=max(1, int(total_steps * _warmup_ratio)))
+
     targs = TrainingArguments(
         output_dir=str(out_dir),
         num_train_epochs=args.epochs,
@@ -149,16 +172,19 @@ def mode_train(args):
         gradient_accumulation_steps=args.grad_accum,
         gradient_checkpointing=True,
         learning_rate=args.lr,
-        warmup_ratio=0.05,
         lr_scheduler_type="cosine",
         logging_steps=1,
         save_strategy="epoch",
-        eval_strategy="epoch" if val_rows else "no",
         bf16=torch.cuda.is_bf16_supported(),
         fp16=not torch.cuda.is_bf16_supported(),
         optim="paged_adamw_8bit",
         report_to=[],
         seed=args.seed,
+        **_warmup_kwargs,
+        **_pick(
+            eval_strategy=("epoch" if val_rows else "no"),
+            evaluation_strategy=("epoch" if val_rows else "no"),
+        ),
     )
 
     trainer = Trainer(
@@ -171,7 +197,18 @@ def mode_train(args):
 
     print(f"▶️ شروع آموزش: {len(train_rows)} نمونه، {args.epochs} epoch، ~{total_steps} گام")
     t0 = time.time()
-    result = trainer.train()
+    try:
+        result = trainer.train()
+    except RuntimeError as e:
+        msg = str(e).lower()
+        if "out of memory" in msg or "cuda error" in msg:
+            raise SystemExit(
+                "⛔ حافظهٔ GPU تمام شد. سه راه حل به ترتیب سادگی:\n"
+                "  ۱) --max-len 2560 --batch-size 1 --grad-accum 16\n"
+                "  ۲) --lora-r 8   (پارامترهای کمتر قابل آموزش = حافظهٔ کمتر)\n"
+                "  ۳) --no-4bit را برندارید و مطمئن شوید bitsandbytes نصب است"
+            ) from e
+        raise
     took = time.time() - t0
 
     trainer.save_model(str(out_dir / "adapter"))
@@ -235,8 +272,6 @@ def mode_predict(args):
                 **ids,
                 max_new_tokens=args.max_new_tokens,
                 do_sample=False,
-                temperature=None,
-                top_p=None,
                 pad_token_id=tok.pad_token_id,
                 eos_token_id=tok.eos_token_id,
             )
@@ -275,6 +310,21 @@ def main() -> int:
 
     print("=" * 70)
     print(f"مدل: {args.model} | حالت: {args.mode} | max_len: {args.max_len}")
+    for mod in ("torch", "transformers", "peft", "datasets", "bitsandbytes", "accelerate"):
+        try:
+            m = __import__(mod)
+            print(f"  {mod:12s} {getattr(m, '__version__', '?')}")
+        except Exception:  # noqa: BLE001
+            print(f"  {mod:12s} نصب نیست")
+    try:
+        import torch as _t
+        if _t.cuda.is_available():
+            print(f"  GPU          {_t.cuda.get_device_name(0)} | "
+                  f"{_t.cuda.get_device_properties(0).total_memory/1e9:.1f} GB | bf16={_t.cuda.is_bf16_supported()}")
+        else:
+            print("  GPU          در دسترس نیست (CPU)")
+    except Exception:  # noqa: BLE001
+        pass
     print("=" * 70)
 
     if args.mode in ("train", "all"):
